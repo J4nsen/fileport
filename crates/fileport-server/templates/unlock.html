@@ -1,0 +1,16 @@
+{% extends "base.html" %}
+{% block title %}{{ t.protected_title }}{% endblock %}
+{% block content %}
+<section class="card center narrow">
+  <div class="big-icon">{% include "icons/lock.svg" %}</div>
+  <h1>{{ t.protected_title }}</h1>
+  <p class="hint">{{ t.protected_hint }}</p>
+  {% if wrong %}<p class="banner err" role="alert">{{ t.wrong_password }}</p>{% endif %}
+  <form class="stack" method="post" action="{{ action }}">
+    <label class="field"><span>{{ t.password }}</span>
+      <input type="password" name="password" required autofocus autocomplete="off" maxlength="1024">
+    </label>
+    <button class="btn primary large" type="submit">{{ t.unlock }}</button>
+  </form>
+</section>
+{% endblock %}

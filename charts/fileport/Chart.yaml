@@ -1,0 +1,13 @@
+apiVersion: v2
+name: fileport
+description: Share files and folders from existing volumes through links
+type: application
+version: 0.1.0
+appVersion: "0.1.0"
+kubeVersion: ">=1.27.0-0"
+home: https://github.com/J4nsen/Fileport
+sources:
+  - https://github.com/J4nsen/Fileport
+keywords:
+  - file-sharing
+  - share-links

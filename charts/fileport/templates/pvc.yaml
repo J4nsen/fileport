@@ -1,0 +1,24 @@
+{{- $p := .Values.database.sqlite.persistence }}
+{{- if and (eq .Values.database.type "sqlite") $p.enabled (not $p.existingClaim) }}
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: {{ include "fileport.dataClaim" . }}
+  labels:
+    {{- include "fileport.labels" . | nindent 4 }}
+  annotations:
+    # The database holds all shares; keep it when the release is removed.
+    helm.sh/resource-policy: keep
+    {{- with $p.annotations }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+spec:
+  accessModes:
+    {{- toYaml $p.accessModes | nindent 4 }}
+  {{- with $p.storageClass }}
+  storageClassName: {{ . | quote }}
+  {{- end }}
+  resources:
+    requests:
+      storage: {{ $p.size | quote }}
+{{- end }}

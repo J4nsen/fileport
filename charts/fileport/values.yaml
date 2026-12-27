@@ -1,0 +1,269 @@
+# fileport exposes two separate HTTP endpoints:
+#
+#   public  share links - meant to be reachable from the internet
+#   admin   the UI and API for creating shares - protected by OIDC login
+#
+# Each has its own Service and its own Ingress / HTTPRoute, so that they can
+# live on different hostnames, ingress classes or gateways.
+
+image:
+  repository: ghcr.io/j4nsen/fileport
+  # Defaults to the chart's appVersion.
+  tag: ""
+  pullPolicy: IfNotPresent
+imagePullSecrets: []
+nameOverride: ""
+fullnameOverride: ""
+
+# More than one replica requires database.type=postgres.
+replicaCount: 1
+
+public:
+  # Hostname of the share links, e.g. share.example.com (required).
+  host: ""
+  service:
+    type: ClusterIP
+    port: 80
+    annotations: {}
+  ingress:
+    enabled: false
+    className: ""
+    annotations: {}
+    # With ingress-nginx, uploads and large downloads need:
+    #   nginx.ingress.kubernetes.io/proxy-body-size: "0"
+    #   nginx.ingress.kubernetes.io/proxy-request-buffering: "off"
+    #   nginx.ingress.kubernetes.io/proxy-buffering: "off"
+    #   nginx.ingress.kubernetes.io/proxy-read-timeout: "3600"
+    #   nginx.ingress.kubernetes.io/proxy-send-timeout: "3600"
+    tls:
+      enabled: true
+      # Defaults to "<fullname>-public-tls".
+      secretName: ""
+  httpRoute:
+    enabled: false
+    annotations: {}
+    # parentRefs:
+    #   - name: public-gateway
+    #     namespace: gateway-system
+    #     sectionName: https
+    parentRefs: []
+
+admin:
+  # Hostname of the admin UI, e.g. files-admin.example.com (required).
+  # It must differ from public.host.
+  host: ""
+  service:
+    type: ClusterIP
+    port: 80
+    annotations: {}
+  ingress:
+    enabled: false
+    className: ""
+    # To put a forward-auth proxy such as Authelia in front of the admin UI
+    # in addition to fileport's own OIDC login, add its annotations here.
+    annotations: {}
+    tls:
+      enabled: true
+      # Defaults to "<fullname>-admin-tls".
+      secretName: ""
+  httpRoute:
+    enabled: false
+    annotations: {}
+    parentRefs: []
+
+config:
+  # External URLs. Default to https://<public.host> and https://<admin.host>.
+  publicUrl: ""
+  adminUrl: ""
+  # CIDRs of the reverse proxies (ingress controller pods) in front of
+  # fileport. Only from these addresses is X-Forwarded-For trusted. Without
+  # it, all visitors share the proxy's address for rate limiting and in the
+  # audit log. Usually the cluster's pod CIDR, e.g. ["10.42.0.0/16"].
+  trustedProxies: []
+  # "json" or "text"
+  logFormat: json
+  # Log filter, e.g. "info" or "fileport_server=debug".
+  logLevel: info
+  # Overrides for the [limits] section of the configuration, in the
+  # spelling of the configuration file. All values are integers. Examples:
+  #   requests_per_second: 20
+  #   archives_total: 8
+  #   archive_max_bytes: 214748364800
+  #   upload_max_file_bytes: 10737418240
+  #   audit_retention_days: 365
+  limits: {}
+
+oidc:
+  # Issuer URL of the OpenID Connect provider (required), e.g.
+  # https://auth.example.com. Register the redirect URI
+  # https://<admin.host>/auth/callback there.
+  issuer: ""
+  # Client ID (required). The client secret comes from the Secret below.
+  clientId: ""
+  scopes: [openid, profile, email, groups]
+  groupsClaim: groups
+  # Who may log in. A user is admitted if they are a member of one of
+  # allowedGroups or listed in allowedSubjects. If both are empty, everyone
+  # the provider authenticates is an administrator.
+  allowedGroups: []
+  allowedSubjects: []
+  sessionIdleMinutes: 120
+  sessionMaxHours: 12
+
+secrets:
+  # Name of an existing Secret (recommended, required with GitOps tools that
+  # render with `helm template`). It must contain the keys named under
+  # `keys`. Create it for example with:
+  #
+  #   kubectl create secret generic fileport \
+  #     --from-literal=secret-key="$(openssl rand -base64 48)" \
+  #     --from-literal=oidc-client-secret='...' \
+  #     --from-literal=database-url='postgres://user:pass@host/db'  # postgres only
+  existingSecret: ""
+  keys:
+    secretKey: secret-key
+    oidcClientSecret: oidc-client-secret
+    databaseUrl: database-url
+  # Used only when existingSecret is empty: the chart then creates a Secret.
+  # secretKey signs the cookies of the public endpoint (at least 32
+  # characters); if empty, a random one is generated on first install and
+  # kept on upgrades.
+  secretKey: ""
+  oidcClientSecret: ""
+  # postgres://user:password@host:5432/database (database.type=postgres)
+  databaseUrl: ""
+
+database:
+  # "sqlite": one replica, the database file lives on a persistent volume.
+  # "postgres": external PostgreSQL, allows several replicas.
+  type: sqlite
+  maxConnections: 8
+  sqlite:
+    persistence:
+      enabled: true
+      existingClaim: ""
+      storageClass: ""
+      accessModes: [ReadWriteOnce]
+      size: 1Gi
+      annotations: {}
+
+# The directories that can be shared. Each entry mounts one volume into the
+# pod at /mnt/<name>. Volumes are mounted read-only unless `writable` is
+# true; only writable mounts can receive uploads (file drop).
+#
+# mounts:
+#   - name: media                  # lowercase letters, digits, "-" and "_"
+#     volume:                      # any Kubernetes volume source
+#       persistentVolumeClaim:
+#         claimName: media
+#   - name: inbox
+#     writable: true
+#     subPath: uploads             # optional: only this sub-directory
+#     volume:
+#       nfs:
+#         server: nas.example.com
+#         path: /export/inbox
+#   - name: scans
+#     followSymlinks: false        # default; symlinks are never followed
+#     showHidden: false            # default; dot files are not listed
+#     volume:
+#       hostPath:
+#         path: /srv/scans
+#         type: Directory
+mounts: []
+
+serviceAccount:
+  create: true
+  name: ""
+  annotations: {}
+
+podAnnotations: {}
+podLabels: {}
+
+# The process needs read access to the shared data (and write access to
+# writable mounts). Adjust the IDs to the owner of the files, or add the
+# owning group to supplementalGroups.
+podSecurityContext:
+  runAsNonRoot: true
+  runAsUser: 65532
+  runAsGroup: 65532
+  fsGroup: 65532
+  fsGroupChangePolicy: OnRootMismatch
+  supplementalGroups: []
+  seccompProfile:
+    type: RuntimeDefault
+
+securityContext:
+  allowPrivilegeEscalation: false
+  readOnlyRootFilesystem: true
+  capabilities:
+    drop: [ALL]
+
+resources:
+  requests:
+    cpu: 50m
+    memory: 64Mi
+  limits:
+    memory: 384Mi
+
+# Time for running downloads to finish when a pod is stopped. The server
+# itself waits up to 25 seconds for in-flight requests.
+terminationGracePeriodSeconds: 40
+
+nodeSelector: {}
+tolerations: []
+affinity: {}
+topologySpreadConstraints: []
+priorityClassName: ""
+
+# Additional environment variables, volumes and mounts for the container.
+extraEnv: []
+extraVolumes: []
+extraVolumeMounts: []
+
+podDisruptionBudget:
+  # Only rendered with more than one replica.
+  enabled: true
+  maxUnavailable: 1
+
+metrics:
+  # Prometheus metrics are served on the internal ops port (9090) at
+  # /metrics. This creates a ClusterIP Service for it.
+  service:
+    enabled: false
+    annotations: {}
+  serviceMonitor:
+    enabled: false
+    interval: 30s
+    labels: {}
+
+networkPolicy:
+  enabled: false
+  # Peers allowed to reach each port (NetworkPolicyPeer list). An empty
+  # list means "from anywhere" for public and admin, and "nobody" for ops
+  # (the kubelet's probes are not affected by network policies).
+  #
+  # Restrict the admin port to the ingress controller, for example:
+  #   admin:
+  #     from:
+  #       - namespaceSelector:
+  #           matchLabels:
+  #             kubernetes.io/metadata.name: ingress-nginx
+  public:
+    from: []
+  admin:
+    from: []
+  ops:
+    from: []
+  egress:
+    # Restrict outgoing connections to DNS plus `rules`.
+    enabled: true
+    # fileport needs to reach the OIDC issuer and, if used, PostgreSQL.
+    # The default allows HTTPS and PostgreSQL to any address; tighten it
+    # with `to:` selectors where possible.
+    rules:
+      - ports:
+          - protocol: TCP
+            port: 443
+          - protocol: TCP
+            port: 5432

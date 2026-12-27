@@ -1,0 +1,29 @@
+{{- range $name := list "public" "admin" }}
+{{- $cfg := index $.Values $name }}
+{{- if $cfg.httpRoute.enabled }}
+{{- if not $cfg.httpRoute.parentRefs }}
+{{- fail (printf "%s.httpRoute.parentRefs is required when the HTTPRoute is enabled" $name) }}
+{{- end }}
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: {{ include "fileport.fullname" $ }}-{{ $name }}
+  labels:
+    {{- include "fileport.labels" $ | nindent 4 }}
+    app.kubernetes.io/component: {{ $name }}
+  {{- with $cfg.httpRoute.annotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+spec:
+  parentRefs:
+    {{- toYaml $cfg.httpRoute.parentRefs | nindent 4 }}
+  hostnames:
+    - {{ $cfg.host | quote }}
+  rules:
+    - backendRefs:
+        - name: {{ include "fileport.fullname" $ }}-{{ $name }}
+          port: {{ $cfg.service.port }}
+{{- end }}
+{{- end }}

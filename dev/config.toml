@@ -1,0 +1,41 @@
+# Configuration for running fileport locally against dev/docker-compose.yml:
+#
+#   docker compose -f dev/docker-compose.yml up -d
+#   (cd web/admin && npm ci && npm run build)
+#   cargo run -p fileport-server -- --config dev/config.toml
+#
+# Admin UI:  http://localhost:8081   (admin@example.com / password)
+# Shares:    http://localhost:8080
+
+[server]
+public_listen = "127.0.0.1:8080"
+admin_listen = "127.0.0.1:8081"
+ops_listen = "127.0.0.1:9090"
+public_url = "http://localhost:8080"
+admin_url = "http://localhost:8081"
+# Development only. Never reuse this value.
+secret_key = "dev-only-secret-key-do-not-use-in-production"
+
+[database]
+url = "sqlite://dev/data/fileport.db"
+# With `docker compose --profile postgres up -d`:
+# url = "postgres://fileport:fileport@127.0.0.1:5432/fileport"
+
+[oidc]
+issuer = "http://127.0.0.1:5556/dex"
+client_id = "fileport"
+client_secret = "fileport-dev-secret"
+scopes = ["openid", "profile", "email"]
+
+# Paths are relative to the directory fileport is started from. The folders
+# are created by `just dev-data` (or by hand).
+[[mounts]]
+name = "samples"
+kind = "local"
+options = { root = "/tmp/fileport-dev/samples" }
+
+[[mounts]]
+name = "inbox"
+kind = "local"
+writable = true
+options = { root = "/tmp/fileport-dev/inbox" }

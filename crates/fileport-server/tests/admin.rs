@@ -1,0 +1,518 @@
+//! Behaviour of the admin listener.
+
+mod common;
+
+use axum::http::{Method, StatusCode};
+use common::{ADMIN_URL, PUBLIC_URL, TestApp, get, req};
+use fileport_server::util::now;
+use serde_json::json;
+
+#[tokio::test]
+async fn api_requires_a_session() {
+    let app = TestApp::new().await;
+    for uri in [
+        "/api/me",
+        "/api/mounts",
+        "/api/shares",
+        "/api/fs/files",
+        "/api/audit",
+        "/api/unknown",
+    ] {
+        let res = get(uri).send(&app.admin).await;
+        assert_eq!(res.status, StatusCode::UNAUTHORIZED, "{uri}");
+        assert_eq!(res.json()["error"], "unauthorized");
+    }
+    let res = req(Method::POST, "/api/shares")
+        .json(json!({"kind": "download", "mount": "files", "path": "hello.txt"}))
+        .send(&app.admin)
+        .await;
+    assert_eq!(res.status, StatusCode::UNAUTHORIZED);
+
+    for cookie in [
+        "__Host-fileport_session=garbage",
+        // Well-formed but unknown.
+        "__Host-fileport_session=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+        // Wrong cookie name for an HTTPS deployment.
+        &app.login().await.replace("__Host-", ""),
+    ] {
+        assert_eq!(
+            get("/api/me").cookie(cookie).send(&app.admin).await.status,
+            StatusCode::UNAUTHORIZED
+        );
+    }
+
+    let session = app.login().await;
+    let me = get("/api/me").cookie(&session).send(&app.admin).await;
+    assert_eq!(me.status, StatusCode::OK);
+    assert_eq!(me.json()["name"], "Ada Admin");
+    assert_eq!(me.json()["public_url"], PUBLIC_URL);
+    assert!(
+        me.header("content-security-policy")
+            .contains("script-src 'self'")
+    );
+}
+
+#[tokio::test]
+async fn sessions_expire() {
+    let app = TestApp::new().await;
+    let t = now();
+    let expired = app.session(t - 7200, t - 10, t - 1).await;
+    let idle = app.session(t - 3 * 3600, t - 3 * 3600, t + 3600).await;
+    let fresh = app.session(t - 3600, t - 600, t + 3600).await;
+    assert_eq!(
+        get("/api/me")
+            .cookie(&expired)
+            .send(&app.admin)
+            .await
+            .status,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        get("/api/me").cookie(&idle).send(&app.admin).await.status,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        get("/api/me").cookie(&fresh).send(&app.admin).await.status,
+        StatusCode::OK
+    );
+
+    // Logging out ends the session on the server, not just in the browser.
+    let res = req(Method::POST, "/auth/logout")
+        .cookie(&fresh)
+        .header("origin", ADMIN_URL)
+        .header("x-fileport-csrf", "1")
+        .send(&app.admin)
+        .await;
+    assert_eq!(res.status, StatusCode::NO_CONTENT);
+    assert!(res.header("set-cookie").contains("Max-Age=0"));
+    assert_eq!(
+        get("/api/me").cookie(&fresh).send(&app.admin).await.status,
+        StatusCode::UNAUTHORIZED
+    );
+}
+
+#[tokio::test]
+async fn state_changes_are_protected_against_csrf() {
+    let app = TestApp::new().await;
+    let session = app.login().await;
+    let body = json!({"kind": "download", "mount": "files", "path": "hello.txt"}).to_string();
+    let post = || {
+        req(Method::POST, "/api/shares")
+            .cookie(&session)
+            .header("content-type", "application/json")
+            .body(body.clone())
+    };
+    let cases = [
+        // No origin information at all.
+        post().header("x-fileport-csrf", "1"),
+        // Another site.
+        post()
+            .header("origin", "https://evil.example")
+            .header("x-fileport-csrf", "1"),
+        post()
+            .header("origin", PUBLIC_URL)
+            .header("x-fileport-csrf", "1"),
+        post()
+            .header("origin", "null")
+            .header("x-fileport-csrf", "1"),
+        post()
+            .header("sec-fetch-site", "cross-site")
+            .header("x-fileport-csrf", "1"),
+        post()
+            .header("sec-fetch-site", "same-site")
+            .header("x-fileport-csrf", "1"),
+        // Right origin but a plain form post without the custom header.
+        post().header("origin", ADMIN_URL),
+    ];
+    for (i, case) in cases.into_iter().enumerate() {
+        let res = case.send(&app.admin).await;
+        assert_eq!(res.status, StatusCode::FORBIDDEN, "case {i}");
+    }
+    assert!(
+        get("/api/shares")
+            .cookie(&session)
+            .send(&app.admin)
+            .await
+            .json()
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|s| s["created_by"] != "user-1")
+    );
+
+    let ok = post()
+        .header("origin", ADMIN_URL)
+        .header("x-fileport-csrf", "1")
+        .send(&app.admin)
+        .await;
+    assert_eq!(ok.status, StatusCode::CREATED);
+    let ok = post()
+        .header("sec-fetch-site", "same-origin")
+        .header("x-fileport-csrf", "1")
+        .send(&app.admin)
+        .await;
+    assert_eq!(ok.status, StatusCode::CREATED);
+}
+
+#[tokio::test]
+async fn browsing_mounts() {
+    let app = TestApp::new().await;
+    let session = app.login().await;
+    let mounts = get("/api/mounts")
+        .cookie(&session)
+        .send(&app.admin)
+        .await
+        .json();
+    assert_eq!(
+        mounts,
+        json!([
+            {"name": "files", "kind": "local", "writable": false},
+            {"name": "inbox", "kind": "local", "writable": true},
+        ])
+    );
+
+    let root = get("/api/fs/files")
+        .cookie(&session)
+        .send(&app.admin)
+        .await
+        .json();
+    let names: Vec<&str> = root["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, ["docs", "empty", "hello.txt"], "folders first");
+    assert_eq!(root["entries"][2]["size"], 11);
+    assert_eq!(root["entries"][0]["kind"], "dir");
+
+    let deep = get("/api/fs/files?path=docs/deep")
+        .cookie(&session)
+        .send(&app.admin)
+        .await
+        .json();
+    assert_eq!(deep["entries"][0]["name"], "b.bin");
+    assert_eq!(deep["path"], "docs/deep");
+
+    for (uri, status) in [
+        ("/api/fs/nope", StatusCode::NOT_FOUND),
+        ("/api/fs/files?path=missing", StatusCode::NOT_FOUND),
+        ("/api/fs/files?path=hello.txt", StatusCode::NOT_FOUND),
+        ("/api/fs/files?path=..", StatusCode::BAD_REQUEST),
+        ("/api/fs/files?path=docs/../..", StatusCode::BAD_REQUEST),
+        ("/api/fs/files?path=docs/.secret", StatusCode::NOT_FOUND),
+    ] {
+        let res = get(uri).cookie(&session).send(&app.admin).await;
+        assert_eq!(res.status, status, "{uri}");
+        assert!(!res.text().contains("outside"));
+    }
+}
+
+#[tokio::test]
+async fn share_lifecycle() {
+    let app = TestApp::new().await;
+    let session = app.login().await;
+    let send = |method: Method, uri: &str, body: serde_json::Value| {
+        let (router, session, uri) = (app.admin.clone(), session.clone(), uri.to_owned());
+        async move {
+            req(method, &uri)
+                .cookie(&session)
+                .json(body)
+                .send(&router)
+                .await
+        }
+    };
+
+    let created = send(
+        Method::POST,
+        "/api/shares",
+        json!({"kind": "download", "mount": "files", "path": "/docs/", "label": " Unterlagen ", "max_downloads": 5}),
+    )
+    .await;
+    assert_eq!(created.status, StatusCode::CREATED);
+    let body = created.json();
+    let id = body["share"]["id"].as_str().unwrap().to_owned();
+    let url = body["url"].as_str().unwrap().to_owned();
+    assert!(url.starts_with(&format!("{PUBLIC_URL}/s/")));
+    let link = url.strip_prefix(PUBLIC_URL).unwrap().to_owned();
+    assert_eq!(body["share"]["path"], "docs");
+    assert_eq!(body["share"]["is_dir"], true);
+    assert_eq!(body["share"]["label"], "Unterlagen");
+    assert_eq!(body["share"]["status"], "active");
+    assert_eq!(body["share"]["has_password"], false);
+    assert_eq!(body["share"]["created_by_name"], "Ada Admin");
+    // Neither the token nor its hash is ever returned again.
+    let fetched = get(&format!("/api/shares/{id}"))
+        .cookie(&session)
+        .send(&app.admin)
+        .await;
+    assert!(!fetched.text().contains(&link[3..]) && !fetched.text().contains("token"));
+
+    let page = get(&link).send(&app.public).await;
+    assert_eq!(page.status, StatusCode::OK);
+    assert!(page.text().contains("Unterlagen"));
+
+    // Add a password and an expiry, remove the download limit.
+    let expiry = now() + 3600;
+    let patched = send(
+        Method::PATCH,
+        &format!("/api/shares/{id}"),
+        json!({"password": "correct horse", "expires_at": expiry, "max_downloads": null}),
+    )
+    .await;
+    assert_eq!(patched.status, StatusCode::OK);
+    assert_eq!(patched.json()["has_password"], true);
+    assert_eq!(patched.json()["expires_at"], expiry);
+    assert_eq!(patched.json()["max_downloads"], json!(null));
+    assert_eq!(
+        patched.json()["label"],
+        "Unterlagen",
+        "untouched fields are kept"
+    );
+    assert_eq!(
+        get(&link).send(&app.public).await.status,
+        StatusCode::UNAUTHORIZED
+    );
+
+    let patched = send(
+        Method::PATCH,
+        &format!("/api/shares/{id}"),
+        json!({"password": null}),
+    )
+    .await;
+    assert_eq!(patched.json()["has_password"], false);
+    assert_eq!(patched.json()["expires_at"], expiry);
+    assert_eq!(get(&link).send(&app.public).await.status, StatusCode::OK);
+
+    // A renewed link replaces the old one.
+    let rotated = send(Method::POST, &format!("/api/shares/{id}/rotate"), json!({})).await;
+    let new_link = rotated.json()["url"]
+        .as_str()
+        .unwrap()
+        .strip_prefix(PUBLIC_URL)
+        .unwrap()
+        .to_owned();
+    assert_ne!(new_link, link);
+    assert_eq!(
+        get(&link).send(&app.public).await.status,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        get(&new_link).send(&app.public).await.status,
+        StatusCode::OK
+    );
+
+    let revoked = send(Method::POST, &format!("/api/shares/{id}/revoke"), json!({})).await;
+    assert_eq!(revoked.json()["status"], "revoked");
+    assert_eq!(
+        get(&new_link).send(&app.public).await.status,
+        StatusCode::NOT_FOUND
+    );
+
+    let list = get("/api/shares")
+        .cookie(&session)
+        .send(&app.admin)
+        .await
+        .json();
+    assert!(
+        list.as_array()
+            .unwrap()
+            .iter()
+            .any(|s| s["id"] == id.as_str())
+    );
+
+    let audit = get(&format!("/api/audit?share_id={id}"))
+        .cookie(&session)
+        .send(&app.admin)
+        .await
+        .json();
+    let actions: Vec<&str> = audit
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["action"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        actions,
+        [
+            "share.revoked",
+            "share.link_renewed",
+            "share.updated",
+            "share.updated",
+            "share.created"
+        ]
+    );
+    assert_eq!(audit[0]["actor"], "Ada Admin (user-1)");
+    assert_eq!(audit[0]["ip"], "198.51.100.7");
+
+    let deleted = send(Method::DELETE, &format!("/api/shares/{id}"), json!({})).await;
+    assert_eq!(deleted.status, StatusCode::NO_CONTENT);
+    assert_eq!(
+        get(&format!("/api/shares/{id}"))
+            .cookie(&session)
+            .send(&app.admin)
+            .await
+            .status,
+        StatusCode::NOT_FOUND
+    );
+    for (method, uri) in [
+        (Method::PATCH, format!("/api/shares/{id}")),
+        (Method::DELETE, format!("/api/shares/{id}")),
+        (Method::POST, format!("/api/shares/{id}/revoke")),
+        (Method::POST, format!("/api/shares/{id}/rotate")),
+    ] {
+        assert_eq!(
+            send(method, &uri, json!({})).await.status,
+            StatusCode::NOT_FOUND,
+            "{uri}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn share_creation_is_validated() {
+    let app = TestApp::new().await;
+    let session = app.login().await;
+    let create = |body: serde_json::Value| {
+        let (router, session) = (app.admin.clone(), session.clone());
+        async move {
+            req(Method::POST, "/api/shares")
+                .cookie(&session)
+                .json(body)
+                .send(&router)
+                .await
+        }
+    };
+    let base = json!({"kind": "download", "mount": "files", "path": "hello.txt"});
+    let with = |extra: serde_json::Value| {
+        let mut body = base.clone();
+        body.as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        body
+    };
+    for (body, status) in [
+        (with(json!({"mount": "nope"})), StatusCode::BAD_REQUEST),
+        (
+            with(json!({"path": "../outside.txt"})),
+            StatusCode::BAD_REQUEST,
+        ),
+        (with(json!({"path": "/etc/passwd"})), StatusCode::NOT_FOUND),
+        (with(json!({"path": "missing.txt"})), StatusCode::NOT_FOUND),
+        (with(json!({"path": "docs/.secret"})), StatusCode::NOT_FOUND),
+        (with(json!({"password": "short"})), StatusCode::BAD_REQUEST),
+        (
+            with(json!({"expires_at": now() - 5})),
+            StatusCode::BAD_REQUEST,
+        ),
+        (with(json!({"max_downloads": 0})), StatusCode::BAD_REQUEST),
+        (
+            with(json!({"label": "x".repeat(201)})),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            with(json!({"label": "line\nbreak"})),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            with(json!({"unknown_field": 1})),
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ),
+        (
+            with(json!({"kind": "admin"})),
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ),
+        // Uploads need a folder on a writable mount.
+        (
+            json!({"kind": "drop", "mount": "files", "path": "docs"}),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            json!({"kind": "drop", "mount": "inbox", "path": "missing"}),
+            StatusCode::NOT_FOUND,
+        ),
+        (
+            json!({"kind": "drop", "mount": "inbox", "path": "team", "drop_max_files": -1}),
+            StatusCode::BAD_REQUEST,
+        ),
+    ] {
+        let res = create(body.clone()).await;
+        assert_eq!(res.status, status, "{body}");
+    }
+
+    let drop = create(json!({"kind": "drop", "mount": "inbox", "path": "team", "drop_max_files": 2, "max_downloads": 9})).await;
+    assert_eq!(drop.status, StatusCode::CREATED);
+    assert_eq!(drop.json()["share"]["drop_max_files"], 2);
+    assert_eq!(
+        drop.json()["share"]["max_downloads"],
+        json!(null),
+        "limits of the other kind are dropped"
+    );
+
+    let protected = create(with(json!({"password": "long enough"}))).await;
+    assert_eq!(protected.json()["share"]["has_password"], true);
+    assert!(
+        !protected.text().contains("argon2"),
+        "password hashes never leave the server"
+    );
+}
+
+#[tokio::test]
+async fn login_flow_is_bound_to_the_browser() {
+    let app = TestApp::new().await;
+    // The identity provider of the test setup is unreachable.
+    let res = get("/auth/login").send(&app.admin).await;
+    assert_eq!(res.status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(res.json()["error"], "idp_unavailable");
+
+    // A callback without the cookie that started the login is rejected
+    // before anything is sent to the provider.
+    for uri in [
+        "/auth/callback",
+        "/auth/callback?code=abc",
+        "/auth/callback?code=abc&state=xyz",
+        "/auth/callback?error=access_denied",
+    ] {
+        let res = get(uri).send(&app.admin).await;
+        assert!(res.status.is_client_error(), "{uri}: {}", res.status);
+        assert!(res.cookies().is_empty(), "{uri}");
+    }
+    let res = get("/auth/callback?code=abc&state=xyz")
+        .cookie("__Host-fileport_login=other")
+        .send(&app.admin)
+        .await;
+    assert_eq!(res.status, StatusCode::BAD_REQUEST);
+    // Matching cookie, but a state this server never issued.
+    let res = get("/auth/callback?code=abc&state=xyz")
+        .cookie("__Host-fileport_login=xyz")
+        .send(&app.admin)
+        .await;
+    assert_eq!(res.status, StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn ops_endpoints_and_separation() {
+    let app = TestApp::new().await;
+    assert_eq!(get("/healthz").send(&app.ops).await.text(), "ok");
+    assert_eq!(get("/readyz").send(&app.ops).await.status, StatusCode::OK);
+    // Share links are not served by the admin listener.
+    let (token, _) = app.file_share("hello.txt").await;
+    let res = get(&format!("/s/{token}/dl/hello.txt"))
+        .send(&app.admin)
+        .await;
+    assert_ne!(res.text(), "hello world");
+    // Unknown asset paths are not answered with the application shell.
+    assert_eq!(
+        get("/assets/missing.js").send(&app.admin).await.status,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        req(Method::POST, "/whatever")
+            .header("origin", ADMIN_URL)
+            .header("x-fileport-csrf", "1")
+            .send(&app.admin)
+            .await
+            .status,
+        StatusCode::NOT_FOUND
+    );
+}

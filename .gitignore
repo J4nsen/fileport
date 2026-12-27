@@ -1,0 +1,10 @@
+/target
+node_modules/
+/web/admin/dist/*
+!/web/admin/dist/.gitkeep
+/dev/data/
+/dev/config.local.toml
+*.db
+*.db-shm
+*.db-wal
+.env

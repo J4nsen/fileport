@@ -1,0 +1,47 @@
+{{- range $name := list "public" "admin" }}
+{{- $cfg := index $.Values $name }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "fileport.fullname" $ }}-{{ $name }}
+  labels:
+    {{- include "fileport.labels" $ | nindent 4 }}
+    app.kubernetes.io/component: {{ $name }}
+  {{- with $cfg.service.annotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+spec:
+  type: {{ $cfg.service.type }}
+  selector:
+    {{- include "fileport.selectorLabels" $ | nindent 4 }}
+  ports:
+    - name: http
+      port: {{ $cfg.service.port }}
+      targetPort: {{ $name }}
+      protocol: TCP
+{{- end }}
+{{- if or .Values.metrics.service.enabled .Values.metrics.serviceMonitor.enabled }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "fileport.fullname" . }}-ops
+  labels:
+    {{- include "fileport.labels" . | nindent 4 }}
+    app.kubernetes.io/component: ops
+  {{- with .Values.metrics.service.annotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+spec:
+  type: ClusterIP
+  selector:
+    {{- include "fileport.selectorLabels" . | nindent 4 }}
+  ports:
+    - name: ops
+      port: 9090
+      targetPort: ops
+      protocol: TCP
+{{- end }}

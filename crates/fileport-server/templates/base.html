@@ -1,0 +1,20 @@
+<!doctype html>
+<html lang="{{ t.lang }}">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex, nofollow">
+<meta name="referrer" content="no-referrer">
+<meta name="color-scheme" content="light dark">
+<title>{% block title %}{% endblock %} · fileport</title>
+<link rel="stylesheet" href="/assets/share.css?v={{ v }}">
+<link rel="icon" type="image/svg+xml" href="/assets/favicon.svg?v={{ v }}">
+</head>
+<body>
+<main class="shell">
+{% block content %}{% endblock %}
+</main>
+<footer class="foot">{% include "icons/lock.svg" %}<span>{{ t.footer }}</span></footer>
+<script src="/assets/share.js?v={{ v }}" defer></script>
+</body>
+</html>

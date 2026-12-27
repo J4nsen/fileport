@@ -1,0 +1,21 @@
+{% extends "base.html" %}
+{% block title %}{% if label.is_empty() %}{{ name }}{% else %}{{ label }}{% endif %}{% endblock %}
+{% block content %}
+<section class="card center">
+  <div class="big-icon">{% include "icons/file.svg" %}</div>
+  <p class="eyebrow">{{ t.shared_file }}</p>
+  {% if label.is_empty() -%}
+  <h1 class="break">{{ name }}</h1>
+  {%- else -%}
+  <h1 class="break">{{ label }}</h1>
+  <p class="filename break">{{ name }}</p>
+  {%- endif %}
+  <ul class="meta centered">
+    <li>{{ size }}</li>
+    {% if let Some(m) = modified %}<li>{{ t.modified }} <time datetime="{{ m.iso }}">{{ m.text }}</time></li>{% endif %}
+    {% if let Some(e) = expires %}<li>{% include "icons/clock.svg" %}{{ t.expires }} <time datetime="{{ e.iso }}">{{ e.text }}</time></li>{% endif %}
+    {% if let Some(n) = downloads_left %}<li>{% include "icons/hash.svg" %}{{ t.downloads_left }}: {{ n }}</li>{% endif %}
+  </ul>
+  <a class="btn primary large" href="{{ href }}" download rel="nofollow">{% include "icons/download.svg" %}<span>{{ t.download }}</span></a>
+</section>
+{% endblock %}

@@ -1,0 +1,29 @@
+fileport {{ .Chart.AppVersion }} is installed.
+
+  Share links:  {{ include "fileport.publicUrl" . }}
+  Admin UI:     {{ include "fileport.adminUrl" . }}
+
+Register this redirect URI at your OpenID Connect provider:
+
+  {{ include "fileport.adminUrl" . }}/auth/callback
+{{ if not .Values.mounts }}
+No mounts are configured yet, so there is nothing to share. Add volumes
+under `mounts` in your values.
+{{- end }}
+{{- if not (or .Values.oidc.allowedGroups .Values.oidc.allowedSubjects) }}
+
+WARNING: neither oidc.allowedGroups nor oidc.allowedSubjects is set. Every
+user your identity provider authenticates can create shares.
+{{- end }}
+{{- if not .Values.config.trustedProxies }}
+
+NOTE: config.trustedProxies is empty. Behind an ingress controller, all
+visitors then count as one client for rate limiting, and the audit log
+shows the proxy's address.
+{{- end }}
+{{- if not (or .Values.public.ingress.enabled .Values.public.httpRoute.enabled) }}
+
+NOTE: neither an Ingress nor an HTTPRoute is enabled for the public
+endpoint; route {{ .Values.public.host }} to the Service
+{{ include "fileport.fullname" . }}-public yourself.
+{{- end }}

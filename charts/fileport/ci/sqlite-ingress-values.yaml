@@ -1,0 +1,36 @@
+# Test values: SQLite, both endpoints through Ingress.
+public:
+  host: share.example.com
+  ingress:
+    enabled: true
+    className: nginx
+    annotations:
+      nginx.ingress.kubernetes.io/proxy-body-size: "0"
+admin:
+  host: files-admin.example.com
+  ingress:
+    enabled: true
+    className: nginx
+config:
+  trustedProxies: ["10.42.0.0/16"]
+  limits:
+    archive_max_bytes: 214748364800
+    requests_per_second: 30
+oidc:
+  issuer: https://auth.example.com
+  clientId: fileport
+  allowedGroups: [admins]
+secrets:
+  oidcClientSecret: not-a-real-secret
+mounts:
+  - name: media
+    volume:
+      persistentVolumeClaim:
+        claimName: media
+  - name: inbox
+    writable: true
+    subPath: uploads
+    volume:
+      nfs:
+        server: nas.example.com
+        path: /export/inbox

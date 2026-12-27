@@ -1,0 +1,45 @@
+# cargo-deny configuration: `cargo deny check`
+
+[graph]
+targets = ["x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu"]
+all-features = true
+
+[advisories]
+version = 2
+yanked = "deny"
+ignore = [
+    # `rsa` 0.9 leaks timing information in *private-key* operations
+    # ("Marvin attack"). It is pulled in by `openidconnect`, which fileport
+    # uses only to verify ID token signatures with the provider's public
+    # key; fileport never holds an RSA private key. Remove this entry once
+    # `openidconnect` moves to `rsa` 0.10.
+    { id = "RUSTSEC-2023-0071", reason = "only RSA signature verification with public keys is used" },
+]
+
+[licenses]
+version = 2
+confidence-threshold = 0.9
+allow = [
+    "MIT",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Unicode-3.0",
+    "Zlib",
+    "CDLA-Permissive-2.0",
+]
+
+[licenses.private]
+# The workspace crates are not published.
+ignore = true
+
+[bans]
+multiple-versions = "allow"
+wildcards = "deny"
+allow-wildcard-paths = true
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"

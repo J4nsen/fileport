@@ -1,0 +1,46 @@
+{% extends "base.html" %}
+{% block title %}{{ title }}{% endblock %}
+{% block content %}
+<header class="head">
+  <div class="head-icon">{% include "icons/folder.svg" %}</div>
+  <div class="head-text">
+    <p class="eyebrow">{{ t.shared_folder }}</p>
+    <h1>{{ title }}</h1>
+    <ul class="meta">
+      <li>{{ count }} {% if count == 1 %}{{ t.items_one }}{% else %}{{ t.items_many }}{% endif %}{% if !total_size.is_empty() %} · {{ total_size }}{% endif %}</li>
+      {% if let Some(e) = expires %}<li>{% include "icons/clock.svg" %}{{ t.expires }} <time datetime="{{ e.iso }}">{{ e.text }}</time></li>{% endif %}
+      {% if let Some(n) = downloads_left %}<li>{% include "icons/hash.svg" %}{{ t.downloads_left }}: {{ n }}</li>{% endif %}
+    </ul>
+  </div>
+  <a class="btn primary" href="{{ zip_href }}" rel="nofollow">{% include "icons/archive.svg" %}<span>{{ t.download_all }}</span></a>
+</header>
+
+<nav class="crumbs" aria-label="Breadcrumb">
+  {% for c in crumbs %}<a href="{{ c.href }}">{{ c.label }}</a><span class="sep">/</span>{% endfor %}<span class="here">{{ current }}</span>
+</nav>
+
+<section class="card">
+{% if rows.is_empty() && parent_href.is_none() %}
+  <p class="empty">{{ t.empty_folder }}</p>
+{% else %}
+  <table class="files">
+    <thead><tr><th>{{ t.name }}</th><th class="num">{{ t.size }}</th><th class="when">{{ t.modified }}</th><th class="act"><span class="sr">{{ t.download }}</span></th></tr></thead>
+    <tbody>
+    {% if let Some(href) = parent_href %}
+      <tr><td colspan="4"><a class="entry" href="{{ href }}"><span class="ico dir">{% include "icons/up.svg" %}</span><span class="nm">..</span></a></td></tr>
+    {% endif %}
+    {% for r in rows %}
+      <tr>
+        <td><a class="entry" href="{{ r.href }}"{% if !r.is_dir %} download rel="nofollow"{% endif %}><span class="ico{% if r.is_dir %} dir{% endif %}">{% if r.is_dir %}{% include "icons/folder.svg" %}{% else %}{% include "icons/file.svg" %}{% endif %}</span><span class="nm">{{ r.name }}</span></a></td>
+        <td class="num">{{ r.size }}</td>
+        <td class="when">{% if let Some(m) = r.modified %}<time datetime="{{ m.iso }}">{{ m.text }}</time>{% endif %}</td>
+        <td class="act">{% if r.is_dir %}<a class="iconbtn" href="{{ r.zip_href }}" rel="nofollow" title="{{ t.download_all }}">{% include "icons/archive.svg" %}<span class="sr">{{ t.download_all }}</span></a>{% else %}<a class="iconbtn" href="{{ r.href }}" download rel="nofollow" title="{{ t.download }}">{% include "icons/download.svg" %}<span class="sr">{{ t.download }}</span></a>{% endif %}</td>
+      </tr>
+    {% endfor %}
+    </tbody>
+  </table>
+  {% if rows.is_empty() %}<p class="empty">{{ t.empty_folder }}</p>{% endif %}
+  {% if truncated %}<p class="note">{{ t.listing_truncated }}</p>{% endif %}
+{% endif %}
+</section>
+{% endblock %}

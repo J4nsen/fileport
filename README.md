@@ -1,0 +1,288 @@
+# fileport
+
+Share files and folders from existing volumes through links. Self-hosted,
+written in Rust, built for Kubernetes.
+
+fileport does one thing: an administrator picks a file or folder that already
+exists on a mounted volume and gets a link for it. It does not upload, move or
+delete your files, and it does not need to own your storage.
+
+- **Download shares** for single files and whole folders, with sub-folder
+  navigation and resumable downloads (HTTP range requests).
+- **Folders as ZIP, streamed.** Archives are written on the fly without
+  compression and without temporary files. Memory use stays constant
+  (about 20 MB while streaming a 15 GB folder) and the exact size is known
+  up front, so browsers show real progress.
+- **Upload shares (file drop).** Recipients can hand in files without seeing
+  what is already there. Only possible on volumes explicitly marked writable.
+- **Password, expiry date, download limit** per share; links can be revoked
+  or replaced at any time.
+- **Two separate endpoints.** Share links and the admin interface are served
+  on different ports and hostnames. The admin side requires an OpenID Connect
+  login (Authelia, Keycloak, Dex, ...).
+- **Storage providers** are pluggable in the code base. One is included: the
+  local file system.
+- **SQLite or PostgreSQL**, selected by the database URL.
+- Audit log, Prometheus metrics, German and English interface, light and
+  dark theme.
+
+## How it is put together
+
+One binary, three listeners:
+
+| Listener | Port | Serves | Expose to |
+|---|---|---|---|
+| public | 8080 | share pages, downloads, ZIP, uploads | the internet |
+| admin | 8081 | OIDC login, admin API, admin UI | administrators (optionally behind a forward-auth proxy) |
+| ops | 9090 | `/healthz`, `/readyz`, `/metrics` | the cluster only |
+
+The public listener contains no admin routes at all: the separation is made
+by separate routers, not by path prefixes.
+
+Share links look like `https://share.example.com/s/<token>`. The token is
+256 bits of randomness. Only its hash is stored, which is why a link is shown
+exactly once, when it is created. If it gets lost, create a new link for the
+share ("Create a new link" in the share list); the old one stops working.
+
+## Install on Kubernetes
+
+Requirements: an OpenID Connect provider, and the data you want to share
+available as Kubernetes volumes (PVC, NFS, hostPath, ...).
+
+1. Register a client at your identity provider with the redirect URI
+   `https://<admin host>/auth/callback` (authorization code flow, PKCE S256,
+   client authentication `client_secret_basic`).
+
+2. Create the secret:
+
+   ```sh
+   kubectl create namespace fileport
+   kubectl -n fileport create secret generic fileport \
+     --from-literal=secret-key="$(openssl rand -base64 48)" \
+     --from-literal=oidc-client-secret='<client secret>'
+   # with PostgreSQL additionally:
+   #   --from-literal=database-url='postgres://user:password@host:5432/fileport'
+   ```
+
+3. Write a values file:
+
+   ```yaml
+   public:
+     host: share.example.com
+     ingress:
+       enabled: true
+       className: nginx
+       annotations:
+         # uploads and large downloads must not be buffered or cut off
+         nginx.ingress.kubernetes.io/proxy-body-size: "0"
+         nginx.ingress.kubernetes.io/proxy-request-buffering: "off"
+         nginx.ingress.kubernetes.io/proxy-buffering: "off"
+         nginx.ingress.kubernetes.io/proxy-read-timeout: "3600"
+         nginx.ingress.kubernetes.io/proxy-send-timeout: "3600"
+   admin:
+     host: files-admin.example.com
+     ingress:
+       enabled: true
+       className: nginx
+
+   config:
+     # pod network of the ingress controller, so that the real client
+     # address is used for rate limits and the audit log
+     trustedProxies: ["10.42.0.0/16"]
+
+   oidc:
+     issuer: https://auth.example.com
+     clientId: fileport
+     allowedGroups: [admins]
+
+   secrets:
+     existingSecret: fileport
+
+   mounts:
+     - name: media
+       volume:
+         persistentVolumeClaim:
+           claimName: media
+     - name: inbox
+       writable: true          # may receive uploads
+       volume:
+         persistentVolumeClaim:
+           claimName: inbox
+   ```
+
+4. Install:
+
+   ```sh
+   helm install fileport ./charts/fileport -n fileport -f values.yaml
+   ```
+
+Images are published to `ghcr.io/j4nsen/fileport` (amd64 and arm64): `main`
+for the latest commit, version numbers for releases. The chart defaults to
+the image tag of its own `appVersion`; set `image.tag` to use another one.
+
+### Things to know
+
+- **Gateway API instead of Ingress:** set `public.httpRoute.enabled` /
+  `admin.httpRoute.enabled` and the `parentRefs`. Ingress and HTTPRoute can
+  be switched per endpoint.
+- **Read access to your data:** the container runs as user and group 65532
+  with a read-only root file system. If the shared files are not
+  world-readable, set `podSecurityContext.runAsUser` / `runAsGroup`, or add
+  the owning group to `podSecurityContext.supplementalGroups`.
+- **Volumes are mounted read-only** unless the mount has `writable: true`.
+- **SQLite** (default) keeps its database on a small PVC and runs as a single
+  replica. For several replicas use `database.type: postgres`. Rate limits
+  and concurrency limits are then counted per replica.
+- **Who is an administrator:** everyone who can log in. Restrict that with
+  `oidc.allowedGroups` and/or `oidc.allowedSubjects`; without either, every
+  account at your identity provider can create shares.
+- **Mounts are configuration, not data:** which directories can be shared is
+  decided by the deployment. Nobody can add a path through the web interface.
+- `networkPolicy.enabled`, `metrics.serviceMonitor.enabled` and the other
+  options are documented in [`charts/fileport/values.yaml`](charts/fileport/values.yaml).
+
+### Authelia
+
+A client definition for Authelia (4.38 or newer; compare it with the
+Authelia documentation of your version):
+
+```yaml
+identity_providers:
+  oidc:
+    clients:
+      - client_id: fileport
+        client_name: fileport
+        client_secret: '<digest from: authelia crypto hash generate pbkdf2>'
+        public: false
+        authorization_policy: two_factor
+        require_pkce: true
+        pkce_challenge_method: S256
+        redirect_uris:
+          - https://files-admin.example.com/auth/callback
+        scopes: [openid, profile, email, groups]
+        token_endpoint_auth_method: client_secret_basic
+```
+
+fileport reads name, e-mail and groups from the ID token and, where the
+provider only puts them into the UserInfo response (Authelia's default), from
+there. To additionally place Authelia's forward-auth in front of the whole
+admin hostname, add the corresponding annotations under
+`admin.ingress.annotations`. Never put forward-auth in front of the public
+hostname: share links are meant to work without an account.
+
+## Configuration file
+
+The chart generates this file. Outside Kubernetes, write it yourself and
+start `fileport --config /path/to/config.toml` (`--check` validates it).
+
+```toml
+[server]
+public_url = "https://share.example.com"
+admin_url = "https://files-admin.example.com"
+trusted_proxies = ["10.42.0.0/16"]   # proxies whose X-Forwarded-For is trusted
+log_format = "json"                   # or "text"
+# public_listen = "0.0.0.0:8080", admin_listen = "0.0.0.0:8081", ops_listen = "0.0.0.0:9090"
+
+[database]
+url = "sqlite:///data/fileport.db"    # or postgres://user:pass@host/db
+
+[oidc]
+issuer = "https://auth.example.com"
+client_id = "fileport"
+allowed_groups = ["admins"]
+# allowed_subjects = [], scopes = ["openid", "profile", "email", "groups"],
+# groups_claim = "groups", session_idle_minutes = 120, session_max_hours = 12
+
+[limits]                              # all optional, defaults shown
+requests_per_second = 20              # per client address on the public listener
+requests_burst = 100
+downloads_per_client = 8              # simultaneous
+archives_total = 8                    # simultaneous ZIP downloads
+archives_per_client = 2
+archive_max_entries = 50000
+archive_max_bytes = 214748364800      # 200 GiB
+uploads_total = 16
+uploads_per_client = 4
+upload_max_file_bytes = 10737418240   # 10 GiB, upper bound for every upload share
+unlock_attempts_per_client = 10       # wrong passwords per share within the window
+unlock_attempts_per_share = 300
+unlock_window_seconds = 600
+audit_retention_days = 365            # 0 = keep forever
+
+[[mounts]]
+name = "media"
+kind = "local"
+options = { root = "/mnt/media" }
+
+[[mounts]]
+name = "inbox"
+kind = "local"
+writable = true
+options = { root = "/mnt/inbox", show_hidden = false, follow_symlinks = false }
+```
+
+Secrets are better passed through the environment: `FILEPORT_SECRET_KEY`
+(signs the cookies of the public listener, at least 32 characters),
+`FILEPORT_OIDC_CLIENT_SECRET` and `FILEPORT_DATABASE_URL`. `FILEPORT_LOG`
+sets the log filter, for example `info` or `fileport_server=debug`.
+
+## Behaviour worth knowing
+
+- **Download limit:** every started file download and every ZIP counts as
+  one. Resuming an interrupted download does not count again, and can still
+  be finished from the same browser after the limit has been reached.
+- **Folders are live:** a folder share shows what is in the folder at the
+  time of the visit.
+- **Hidden files and symbolic links** are neither listed nor served
+  (`show_hidden` / `follow_symlinks` change that per mount; links can never
+  leave the mount).
+- **Uploads never overwrite:** a second `report.pdf` becomes
+  `report (1).pdf`. Files appear under their final name only when complete.
+- **Expired, revoked, used-up and unknown links** all show the same
+  "not found" page.
+
+Security design, threat model and operating advice are in
+[SECURITY.md](SECURITY.md).
+
+## Development
+
+Requirements: Rust (stable), Node.js 26, Docker.
+
+```sh
+docker compose -f dev/docker-compose.yml up -d dex   # OIDC provider for local logins
+(cd web/admin && npm ci && npm run build)            # admin UI, embedded into the binary
+mkdir -p dev/data /tmp/fileport-dev/samples /tmp/fileport-dev/inbox
+cargo run -p fileport-server -- --config dev/config.toml
+```
+
+Admin UI: <http://localhost:8081> (log in as `admin@example.com` /
+`password`), share links: <http://localhost:8080>. For work on the admin UI
+with hot reload, additionally run `npm run dev` in `web/admin` and open
+<http://localhost:5173>. A [`justfile`](justfile) wraps these commands.
+
+```sh
+cargo test --workspace                               # SQLite
+FILEPORT_TEST_DATABASE_URL=postgres://... cargo test -p fileport-server --tests
+cargo test --release -p fileport-zip --test archive -- --ignored   # ZIP64 > 4 GiB
+```
+
+### Layout
+
+```
+crates/fileport-core            paths, the StorageProvider trait, registry
+crates/fileport-provider-local  local file system provider
+crates/fileport-zip             streaming ZIP64 writer (store only)
+crates/fileport-server          the binary: public, admin and ops listeners
+web/admin                       admin UI (Svelte)
+charts/fileport                 Helm chart
+```
+
+### Adding a storage provider
+
+Providers are compiled in. Implement `StorageProvider` (`stat`, `list`,
+`open_read`, optionally `create` for uploads) and `ProviderFactory` from
+`fileport-core` in a new crate, then register the factory in
+`provider_registry()` in `crates/fileport-server/src/state.rs` behind a Cargo
+feature. A mount selects it with `kind = "<your kind>"`; its `options` table
+is passed to the factory. Providers only ever receive validated relative
+paths (`VPath`), never raw request input.

@@ -1,0 +1,24 @@
+# Local development dependencies: an OpenID Connect provider (Dex) and,
+# optionally, PostgreSQL. Nothing here is meant for production.
+#
+#   docker compose -f dev/docker-compose.yml up -d
+#
+# Login at Dex: admin@example.com / password
+services:
+  dex:
+    image: ghcr.io/dexidp/dex:latest
+    command: ["dex", "serve", "/etc/dex/config.yaml"]
+    volumes:
+      - ./dex.yaml:/etc/dex/config.yaml:ro
+    ports:
+      - "127.0.0.1:5556:5556"
+
+  postgres:
+    image: postgres:18-alpine
+    profiles: ["postgres"]
+    environment:
+      POSTGRES_USER: fileport
+      POSTGRES_PASSWORD: fileport
+      POSTGRES_DB: fileport
+    ports:
+      - "127.0.0.1:5432:5432"

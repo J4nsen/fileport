@@ -1,0 +1,41 @@
+# Test values: PostgreSQL with several replicas, Gateway API, existing
+# Secret, network policy and ServiceMonitor.
+replicaCount: 3
+public:
+  host: share.example.com
+  httpRoute:
+    enabled: true
+    parentRefs:
+      - name: public-gateway
+        namespace: gateway-system
+admin:
+  host: files-admin.example.com
+  httpRoute:
+    enabled: true
+    parentRefs:
+      - name: internal-gateway
+        namespace: gateway-system
+oidc:
+  issuer: https://auth.example.com
+  clientId: fileport
+database:
+  type: postgres
+secrets:
+  existingSecret: fileport-secrets
+mounts:
+  - name: scans
+    showHidden: true
+    volume:
+      hostPath:
+        path: /srv/scans
+        type: Directory
+metrics:
+  serviceMonitor:
+    enabled: true
+networkPolicy:
+  enabled: true
+  admin:
+    from:
+      - namespaceSelector:
+          matchLabels:
+            kubernetes.io/metadata.name: gateway-system

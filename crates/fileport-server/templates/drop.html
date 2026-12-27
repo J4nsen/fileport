@@ -1,0 +1,30 @@
+{% extends "base.html" %}
+{% block title %}{{ title }}{% endblock %}
+{% block content %}
+<section class="card center">
+  <div class="big-icon">{% include "icons/upload.svg" %}</div>
+  <p class="eyebrow">{{ t.drop_title }}</p>
+  <h1 class="break">{{ title }}</h1>
+  <p class="hint">{{ t.drop_hint }}</p>
+  {% if let Some(n) = uploaded %}<p class="banner ok">{% if *n == 1 %}1 {{ t.drop_done_one }}{% else %}{{ n }} {{ t.drop_done_many }}{% endif %}</p>{% endif %}
+  <form id="drop" class="drop" method="post" action="{{ form_action }}" enctype="multipart/form-data"
+        data-put="{{ put_base }}" data-max="{{ max_file_bytes }}"
+        data-ok="{{ t.upload_ok }}" data-failed="{{ t.upload_failed }}" data-too-large="{{ t.upload_too_large }}"
+        data-quota="{{ t.upload_quota }}" data-bad-name="{{ t.upload_bad_name }}" data-busy="{{ t.upload_busy }}">
+    <label class="zone" id="zone">
+      {% include "icons/upload.svg" %}
+      <strong>{{ t.drop_zone }}</strong>
+      <span>{{ t.drop_browse }}</span>
+      <input type="file" name="file" id="files" multiple required>
+    </label>
+    <button class="btn primary large" type="submit" id="submit">{% include "icons/upload.svg" %}<span>{{ t.drop_submit }}</span></button>
+  </form>
+  <ul class="uploads" id="uploads" aria-live="polite"></ul>
+  <ul class="meta centered">
+    <li>{{ t.drop_max_file }}: {{ max_file }}</li>
+    {% if let Some(n) = remaining_files %}<li>{{ t.drop_remaining_files }}: {{ n }}</li>{% endif %}
+    {% if let Some(s) = remaining_space %}<li>{{ t.drop_remaining_space }}: {{ s }}</li>{% endif %}
+    {% if let Some(e) = expires %}<li>{% include "icons/clock.svg" %}{{ t.expires }} <time datetime="{{ e.iso }}">{{ e.text }}</time></li>{% endif %}
+  </ul>
+</section>
+{% endblock %}

@@ -1,0 +1,9 @@
+# Everything not needed to build the image.
+.git
+.github
+target
+**/node_modules
+web/admin/dist
+charts
+dev
+*.md

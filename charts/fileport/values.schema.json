@@ -1,0 +1,210 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "fileport chart values",
+  "type": "object",
+  "required": ["image", "public", "admin", "oidc", "database", "secrets"],
+  "definitions": {
+    "endpoint": {
+      "type": "object",
+      "required": ["host", "service", "ingress", "httpRoute"],
+      "additionalProperties": false,
+      "properties": {
+        "host": { "type": "string" },
+        "service": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "type": { "type": "string", "enum": ["ClusterIP", "NodePort", "LoadBalancer"] },
+            "port": { "type": "integer", "minimum": 1, "maximum": 65535 },
+            "annotations": { "type": "object" }
+          }
+        },
+        "ingress": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "enabled": { "type": "boolean" },
+            "className": { "type": "string" },
+            "annotations": { "type": "object" },
+            "tls": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "enabled": { "type": "boolean" },
+                "secretName": { "type": "string" }
+              }
+            }
+          }
+        },
+        "httpRoute": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "enabled": { "type": "boolean" },
+            "annotations": { "type": "object" },
+            "parentRefs": { "type": "array", "items": { "type": "object", "required": ["name"] } }
+          }
+        }
+      }
+    },
+    "peers": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": { "from": { "type": "array", "items": { "type": "object" } } }
+    }
+  },
+  "properties": {
+    "image": {
+      "type": "object",
+      "required": ["repository"],
+      "additionalProperties": false,
+      "properties": {
+        "repository": { "type": "string", "minLength": 1 },
+        "tag": { "type": "string" },
+        "pullPolicy": { "type": "string", "enum": ["Always", "IfNotPresent", "Never"] }
+      }
+    },
+    "replicaCount": { "type": "integer", "minimum": 1 },
+    "public": { "$ref": "#/definitions/endpoint" },
+    "admin": { "$ref": "#/definitions/endpoint" },
+    "config": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "publicUrl": { "type": "string", "pattern": "^(https?://[^/]+)?$" },
+        "adminUrl": { "type": "string", "pattern": "^(https?://[^/]+)?$" },
+        "trustedProxies": { "type": "array", "items": { "type": "string", "pattern": "/[0-9]+$" } },
+        "logFormat": { "type": "string", "enum": ["json", "text"] },
+        "logLevel": { "type": "string" },
+        "limits": {
+          "type": "object",
+          "additionalProperties": false,
+          "patternProperties": { "^[a-z_]+$": { "type": "integer", "minimum": 0 } }
+        }
+      }
+    },
+    "oidc": {
+      "type": "object",
+      "required": ["issuer", "clientId"],
+      "additionalProperties": false,
+      "properties": {
+        "issuer": { "type": "string" },
+        "clientId": { "type": "string" },
+        "scopes": { "type": "array", "items": { "type": "string" } },
+        "groupsClaim": { "type": "string" },
+        "allowedGroups": { "type": "array", "items": { "type": "string" } },
+        "allowedSubjects": { "type": "array", "items": { "type": "string" } },
+        "sessionIdleMinutes": { "type": "integer", "minimum": 1 },
+        "sessionMaxHours": { "type": "integer", "minimum": 1 }
+      }
+    },
+    "secrets": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "existingSecret": { "type": "string" },
+        "keys": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "secretKey": { "type": "string", "minLength": 1 },
+            "oidcClientSecret": { "type": "string", "minLength": 1 },
+            "databaseUrl": { "type": "string", "minLength": 1 }
+          }
+        },
+        "secretKey": { "type": "string" },
+        "oidcClientSecret": { "type": "string" },
+        "databaseUrl": { "type": "string" }
+      }
+    },
+    "database": {
+      "type": "object",
+      "required": ["type"],
+      "additionalProperties": false,
+      "properties": {
+        "type": { "type": "string", "enum": ["sqlite", "postgres"] },
+        "maxConnections": { "type": "integer", "minimum": 1 },
+        "sqlite": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "persistence": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "enabled": { "type": "boolean" },
+                "existingClaim": { "type": "string" },
+                "storageClass": { "type": "string" },
+                "accessModes": { "type": "array", "items": { "type": "string" } },
+                "size": { "type": "string" },
+                "annotations": { "type": "object" }
+              }
+            }
+          }
+        }
+      }
+    },
+    "mounts": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["name", "volume"],
+        "additionalProperties": false,
+        "properties": {
+          "name": { "type": "string", "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$" },
+          "writable": { "type": "boolean" },
+          "followSymlinks": { "type": "boolean" },
+          "showHidden": { "type": "boolean" },
+          "subPath": { "type": "string" },
+          "volume": { "type": "object", "minProperties": 1, "maxProperties": 1 }
+        }
+      }
+    },
+    "networkPolicy": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": { "type": "boolean" },
+        "public": { "$ref": "#/definitions/peers" },
+        "admin": { "$ref": "#/definitions/peers" },
+        "ops": { "$ref": "#/definitions/peers" },
+        "egress": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "enabled": { "type": "boolean" },
+            "rules": { "type": "array", "items": { "type": "object" } }
+          }
+        }
+      }
+    },
+    "metrics": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "service": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": { "enabled": { "type": "boolean" }, "annotations": { "type": "object" } }
+        },
+        "serviceMonitor": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "enabled": { "type": "boolean" },
+            "interval": { "type": "string" },
+            "labels": { "type": "object" }
+          }
+        }
+      }
+    },
+    "podDisruptionBudget": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": { "type": "boolean" },
+        "maxUnavailable": { "type": ["integer", "string"] }
+      }
+    }
+  }
+}
