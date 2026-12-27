@@ -38,10 +38,10 @@ data:
     {{ $key }} = {{ $value | int64 }}
     {{- end }}
     {{- end }}
-    {{- if .Values.config.delivery.webdav.enabled }}
+    {{- if not .Values.config.delivery.webdav.enabled }}
 
     [delivery.webdav]
-    enabled = true
+    enabled = false
     {{- end }}
     {{- range .Values.mounts }}
 

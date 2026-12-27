@@ -21,9 +21,9 @@ delete your files, and it does not need to own your storage.
 - **Two separate endpoints.** Share links and the admin interface are served
   on different ports and hostnames. The admin side requires an OpenID Connect
   login (Authelia, Keycloak, Dex, ...).
-- **WebDAV (optional, read-only).** A share can also be used as a network
-  folder with the same link, for example to mirror a large folder with
-  `rclone sync`.
+- **WebDAV (per share, read-only).** A share can also be offered as a
+  network folder, for example to mirror a large folder with `rclone sync`.
+  The share page then tells recipients how.
 - **Two plugin interfaces** in the code base: storage providers (where
   shared files come from; included: the local file system) and deliveries
   (how they reach the recipient; included: web pages and WebDAV).
@@ -233,7 +233,7 @@ unlock_window_seconds = 600
 audit_retention_days = 365            # 0 = keep forever
 
 [delivery.webdav]                     # see "WebDAV" below
-enabled = false
+enabled = true                        # false: cannot be switched on for any share
 
 [[mounts]]
 name = "media"
@@ -257,17 +257,23 @@ sets the log filter, for example `info` or `fileport_server=debug`.
 
 ## WebDAV
 
-With `[delivery.webdav] enabled = true` (Helm: `config.delivery.webdav.enabled`)
-every download share is also a read-only WebDAV folder on the public host:
+WebDAV is switched on share by share: tick "Also offer through WebDAV" when
+creating or editing a download share. The share is then also a read-only
+WebDAV folder on the public host:
 
 ```
 https://share.example.com/s/<token>       the share page
 https://share.example.com/dav/<token>/    the same share as WebDAV
 ```
 
-The admin interface shows both addresses for a share. Mirroring a folder
-with [rclone](https://rclone.org), which only fetches what is new or changed
-on later runs:
+Recipients do not need to be told separately: the share page shows the
+address and the rclone command below the files. Shares without the tick do
+not exist under `/dav/`. To keep WebDAV out of a server altogether, set
+`[delivery.webdav] enabled = false` (Helm: `config.delivery.webdav.enabled`);
+the option then disappears from the admin interface.
+
+Mirroring a folder with [rclone](https://rclone.org), which only fetches
+what is new or changed on later runs:
 
 ```sh
 rclone sync :webdav: ./target --webdav-url https://share.example.com/dav/<token>/
@@ -377,10 +383,17 @@ Implement `Delivery` and `DeliveryFactory` from
 `crates/fileport-server/src/delivery/mod.rs` and list the factory in
 `factories()` behind a Cargo feature. A delivery contributes routes to the
 public HTTP listener (`public_routes`), runs a listener of its own for
-another protocol (`run`), or both, and says under which address a share is
-reachable (`link`, shown in the admin interface). It is switched on with
-`[delivery.<kind>] enabled = true`; further keys of that section are its
-options.
+another protocol (`run`), or both, says which kinds of shares it can serve
+(`supports`) and under which address a share is reachable (`link`).
+
+The web pages serve every share. Every other delivery is switched on share
+by share: the admin API offers it (`deliveries` in `/api/me`, the
+`deliveries` field of a share) and stores the choice, and the delivery
+answers only for shares that `delivery::serves` accepts. The configuration
+decides what a server offers at all (`[delivery.<kind>] enabled = false`);
+further keys of that section are the delivery's options. To tell recipients
+about a new delivery, add a hint to the share page like the one for WebDAV
+(`templates/webdav.html`).
 
 A delivery must not decide on its own who gets what. It resolves links,
 checks passwords and counts downloads through `access.rs` (`resolve`,

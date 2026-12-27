@@ -97,10 +97,13 @@ metrics are on a third port that is not routed at all.
   away, so the read load a visitor can cause is bounded by the same limits
   as for downloading the archive.
 
-### WebDAV (optional)
+### WebDAV (per share)
 
-Off unless `[delivery.webdav]` is enabled. It adds read-only access to
-download shares at `/dav/<token>/` on the public listener.
+Off for every share unless an administrator switches it on for that share;
+`[delivery.webdav] enabled = false` removes it from the server altogether.
+It adds read-only access to a download share at `/dav/<token>/` on the
+public listener, and the share page then shows that address. A share
+without it answers there like a link that does not exist.
 
 - It goes through the same access checks as the share pages: the link's
   token, expiry, revocation, password, download limit, the audit log, the

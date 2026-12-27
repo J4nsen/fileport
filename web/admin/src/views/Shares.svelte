@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { api, type AuditEntry, type Share, type ShareLinks, type ShareStatus } from "../lib/api";
+  import { api, type AuditEntry, type Share, type ShareStatus } from "../lib/api";
   import AuditTable from "../lib/AuditTable.svelte";
   import Icon from "../lib/Icon.svelte";
   import { formatSize, formatTime, t } from "../lib/i18n.svelte";
@@ -14,8 +14,8 @@
   let status = $state<ShareStatus | "all">("all");
 
   let editing = $state<Share | null>(null);
-  let renewed = $state<ShareLinks | null>(null);
-  let shown = $state<({ share: Share } & ShareLinks) | null>(null);
+  let renewed = $state<{ url: string } | null>(null);
+  let shown = $state<{ share: Share; url: string } | null>(null);
   let history = $state<{ share: Share; entries: AuditEntry[] | null } | null>(null);
 
   async function load() {
@@ -43,6 +43,11 @@
       );
     }),
   );
+
+  /** How a delivery is called in the list. */
+  function deliveryName(kind: string) {
+    return kind === "webdav" ? "WebDAV" : kind;
+  }
 
   function title(s: Share) {
     return s.label || s.path.split("/").pop() || s.mount;
@@ -161,6 +166,9 @@
                     {#if s.has_password}
                       <span class="lock" title={t("shares.protected")}><Icon name="lock" size={14} /></span>
                     {/if}
+                    {#each s.deliveries as kind (kind)}
+                      <span class="badge accent via" title={t("shares.via")}>{deliveryName(kind)}</span>
+                    {/each}
                     <a class="path" href={browseUrl(s)} {@attach link}>{s.mount}:/{s.path}</a>
                   </div>
                 </div>
@@ -235,7 +243,6 @@
   <Modal title={`${t("share.link")}: ${title(shown.share)}`} onclose={() => (shown = null)}>
     <ShareResult
       url={shown.url}
-      links={shown.links}
       info={shown.share.has_password ? t("share.passwordNotShown") : undefined}
       onclose={() => (shown = null)}
     />
@@ -244,7 +251,7 @@
 
 {#if renewed}
   <Modal title={t("share.rotated")} onclose={() => (renewed = null)}>
-    <ShareResult url={renewed.url} links={renewed.links} note={t("share.rotatedText")} onclose={() => (renewed = null)} />
+    <ShareResult url={renewed.url} note={t("share.rotatedText")} onclose={() => (renewed = null)} />
   </Modal>
 {/if}
 
@@ -288,6 +295,12 @@
   }
   .lock {
     color: var(--muted);
+  }
+  .via {
+    margin-left: 4px;
+    padding: 1px 7px;
+    font-size: 0.7rem;
+    vertical-align: 1px;
   }
   .path {
     display: block;

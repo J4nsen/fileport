@@ -73,10 +73,10 @@ const de = {
     "Das Passwort wird nur jetzt angezeigt. Es wird nicht gespeichert; den Link kannst du später unter „Freigaben“ wieder abrufen.",
   "share.passwordNotShown": "Diese Freigabe ist passwortgeschützt. Das Passwort ist nicht gespeichert und wird hier nicht angezeigt.",
   "share.link": "Link",
-  "share.link.webdav": "WebDAV",
-  "share.link.webdavHint":
-    "Zum Abgleichen ganzer Ordner mit rclone oder als Netzlaufwerk, nur lesend. Bei Passwortschutz ist der Benutzername beliebig. Beispiel:",
-  "share.link.webdavTarget": "./ziel",
+  "share.webdav": "Auch per WebDAV bereitstellen",
+  "share.webdav.hint":
+    "Für rclone oder als Netzlaufwerk, nur lesend. Die Adresse steht dann auf der Freigabe-Seite. Alles, was ein Empfänger innerhalb von zwölf Stunden so abruft, zählt als ein Download.",
+  "shares.via": "Auch auf diesem Weg erreichbar",
   "share.rotated": "Neuer Link erzeugt",
   "share.rotatedText": "Der bisherige Link funktioniert ab sofort nicht mehr.",
 
@@ -211,10 +211,10 @@ const en: Record<Key, string> = {
     "The password is shown only now. It is not stored; the link can be retrieved again later under “Shares”.",
   "share.passwordNotShown": "This share is password protected. The password is not stored and is not shown here.",
   "share.link": "Link",
-  "share.link.webdav": "WebDAV",
-  "share.link.webdavHint":
-    "For syncing whole folders with rclone or as a network drive, read-only. With a password, any user name works. Example:",
-  "share.link.webdavTarget": "./target",
+  "share.webdav": "Also offer through WebDAV",
+  "share.webdav.hint":
+    "For rclone or as a network drive, read-only. The share page then shows the address. Everything a recipient fetches this way within twelve hours counts as one download.",
+  "shares.via": "Also reachable this way",
   "share.rotated": "New link created",
   "share.rotatedText": "The previous link no longer works.",
 

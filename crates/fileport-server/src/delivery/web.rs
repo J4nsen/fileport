@@ -1,5 +1,6 @@
 //! The web pages: share pages for browsers with downloads, folder archives
-//! and uploads. Always on; the handlers are in [`crate::public`].
+//! and uploads. Always on and serving every share; the handlers are in
+//! [`crate::public`].
 
 use std::sync::Arc;
 
@@ -9,7 +10,7 @@ use axum::extract::DefaultBodyLimit;
 use axum::routing::{get, post, put};
 
 use super::{Delivery, DeliveryFactory, no_options};
-use crate::db::Share;
+use crate::db::ShareKind;
 use crate::public::{archive, download, share, upload};
 use crate::state::AppState;
 
@@ -20,10 +21,6 @@ pub struct Factory;
 impl DeliveryFactory for Factory {
     fn kind(&self) -> &'static str {
         KIND
-    }
-
-    fn enabled_by_default(&self) -> bool {
-        true
     }
 
     /// Links to the share pages are what the admin interface hands out, and
@@ -63,7 +60,16 @@ impl Delivery for Web {
             )
     }
 
-    fn link(&self, public_url: &str, _share: &Share, token: &str) -> Option<String> {
-        Some(format!("{public_url}{}", share_path(token)))
+    fn supports(&self, _kind: ShareKind) -> bool {
+        true
+    }
+
+    /// Every share has its page.
+    fn opt_in(&self) -> bool {
+        false
+    }
+
+    fn link(&self, public_url: &str, token: &str) -> String {
+        format!("{public_url}{}", share_path(token))
     }
 }

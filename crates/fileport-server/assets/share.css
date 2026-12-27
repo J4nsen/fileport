@@ -217,6 +217,42 @@ a:hover { text-decoration: underline; }
 .break { overflow-wrap: anywhere; }
 .filename { margin: 0; color: var(--muted); }
 
+/* ---- other ways to use the share ---- */
+
+.more { margin-top: 16px; }
+.card.center + .more { max-width: 560px; margin-left: auto; margin-right: auto; }
+.more summary { padding: 14px 18px; font-weight: 600; cursor: pointer; }
+.more summary:hover { color: var(--accent); }
+.more-body { padding: 0 18px 18px; color: var(--muted); font-size: .92rem; }
+.more-body p { margin: 0 0 12px; overflow-wrap: anywhere; }
+.more-body p:last-child { margin-bottom: 0; }
+.copyfield { display: grid; gap: 6px; margin: 0 0 14px; color: var(--text); font-weight: 600; }
+.copyrow { display: flex; gap: 8px; }
+
+.copyrow input {
+  flex: 1;
+  min-width: 0;
+  padding: 9px 12px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--bg);
+  color: var(--text);
+  font: .85rem ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+}
+
+html:not(.js) [data-copy] { display: none; }
+
+.cmd {
+  margin: 0 0 12px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: var(--bg);
+  color: var(--text);
+  font: .82rem ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
 .empty, .note {
   margin: 0;
   padding: 28px 20px;

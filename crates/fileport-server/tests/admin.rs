@@ -372,86 +372,151 @@ async fn share_lifecycle() {
     }
 }
 
-/// The admin interface gets one link per delivery that serves the share.
+/// Deliveries besides the web page are switched on share by share.
 #[cfg(feature = "delivery-webdav")]
 #[tokio::test]
-async fn links_of_all_deliveries_are_returned() {
-    let create = |app: &TestApp, session: &str, body: serde_json::Value| {
-        let (router, session) = (app.admin.clone(), session.to_owned());
+async fn deliveries_are_chosen_per_share() {
+    let app = TestApp::new().await;
+    let session = app.login().await;
+    let create = |body: serde_json::Value| {
+        let (router, session) = (app.admin.clone(), session.clone());
         async move {
             req(Method::POST, "/api/shares")
                 .cookie(&session)
                 .json(body)
                 .send(&router)
                 .await
-                .json()
         }
     };
-    let download = json!({"kind": "download", "mount": "files", "path": "docs"});
+    let update = |id: &str, body: serde_json::Value| {
+        let (router, session, uri) = (
+            app.admin.clone(),
+            session.clone(),
+            format!("/api/shares/{id}"),
+        );
+        async move {
+            req(Method::PATCH, &uri)
+                .cookie(&session)
+                .json(body)
+                .send(&router)
+                .await
+        }
+    };
+    let propfind = |token: &str| {
+        let (router, uri) = (app.public.clone(), format!("/dav/{token}/"));
+        async move {
+            req(Method::from_bytes(b"PROPFIND").unwrap(), &uri)
+                .header("depth", "1")
+                .send(&router)
+                .await
+                .status
+        }
+    };
+    let page = |token: &str| {
+        let (router, uri) = (app.public.clone(), format!("/s/{token}"));
+        async move { get(&uri).send(&router).await.text() }
+    };
 
-    // Only the web pages by default.
-    let app = TestApp::new().await;
-    let session = app.login().await;
-    let created = create(&app, &session, download.clone()).await;
-    assert_eq!(
-        created["links"],
-        json!([{"kind": "web", "url": created["url"]}])
-    );
-
-    let app = TestApp::with_webdav().await;
-    let session = app.login().await;
-    let created = create(&app, &session, download).await;
-    let url = created["url"].as_str().unwrap();
-    let token = url.rsplit('/').next().unwrap();
-    let webdav = format!("{PUBLIC_URL}/dav/{token}/");
-    let expected = json!([
-        {"kind": "web", "url": url},
-        {"kind": "webdav", "url": webdav},
-    ]);
-    assert_eq!(created["links"], expected);
-    let id = created["share"]["id"].as_str().unwrap();
-    let later = get(&format!("/api/shares/{id}/link"))
+    // The interface learns what it can offer.
+    let me = get("/api/me")
         .cookie(&session)
         .send(&app.admin)
         .await
         .json();
-    assert_eq!(later["links"], expected);
-    // The address works as given.
-    let path = webdav.strip_prefix(PUBLIC_URL).unwrap();
-    let list = req(Method::from_bytes(b"PROPFIND").unwrap(), path)
-        .header("depth", "1")
-        .send(&app.public)
-        .await;
-    assert_eq!(list.status, StatusCode::MULTI_STATUS);
+    assert_eq!(
+        me["deliveries"],
+        json!([{"kind": "webdav", "share_kinds": ["download"]}])
+    );
 
+    // Nothing but the web page unless asked for.
+    let plain = create(json!({"kind": "download", "mount": "files", "path": "docs"}))
+        .await
+        .json();
+    assert_eq!(plain["share"]["deliveries"], json!([]));
+    let plain_id = plain["share"]["id"].as_str().unwrap();
+    let plain_token = plain["url"].as_str().unwrap().rsplit('/').next().unwrap();
+    assert_eq!(propfind(plain_token).await, StatusCode::NOT_FOUND);
+    assert!(!page(plain_token).await.contains("/dav/"));
+
+    let created = create(json!({
+        "kind": "download", "mount": "files", "path": "docs", "deliveries": ["webdav"],
+    }))
+    .await;
+    assert_eq!(created.status, StatusCode::CREATED);
+    let created = created.json();
+    assert_eq!(created["share"]["deliveries"], json!(["webdav"]));
+    let token = created["url"].as_str().unwrap().rsplit('/').next().unwrap();
+    assert_eq!(propfind(token).await, StatusCode::MULTI_STATUS);
+    // The share page tells visitors the address.
+    let address = format!("{PUBLIC_URL}/dav/{token}/");
+    assert!(page(token).await.contains(&address));
+
+    // It can be switched on and off later; other changes leave it alone.
+    let on = update(plain_id, json!({"deliveries": ["webdav"]})).await;
+    assert_eq!(on.status, StatusCode::OK);
+    assert_eq!(on.json()["deliveries"], json!(["webdav"]));
+    assert_eq!(propfind(plain_token).await, StatusCode::MULTI_STATUS);
+    assert!(page(plain_token).await.contains("/dav/"));
+    let renamed = update(plain_id, json!({"label": "Papers"})).await.json();
+    assert_eq!(renamed["deliveries"], json!(["webdav"]));
+    let off = update(plain_id, json!({"deliveries": []})).await.json();
+    assert_eq!(off["deliveries"], json!([]));
+    assert_eq!(propfind(plain_token).await, StatusCode::NOT_FOUND);
+    assert!(!page(plain_token).await.contains("/dav/"));
+
+    // A new link moves the address along.
+    let id = created["share"]["id"].as_str().unwrap();
     let rotated = req(Method::POST, &format!("/api/shares/{id}/rotate"))
         .cookie(&session)
         .json(json!({}))
         .send(&app.admin)
         .await
         .json();
-    let new_url = rotated["url"].as_str().unwrap();
-    assert_ne!(new_url, url);
-    let new_token = new_url.rsplit('/').next().unwrap();
-    assert_eq!(
-        rotated["links"][1]["url"],
-        format!("{PUBLIC_URL}/dav/{new_token}/")
-    );
-    // The old address is dead.
-    let list = req(Method::from_bytes(b"PROPFIND").unwrap(), path)
-        .header("depth", "1")
-        .send(&app.public)
-        .await;
-    assert_eq!(list.status, StatusCode::NOT_FOUND);
+    let new_token = rotated["url"].as_str().unwrap().rsplit('/').next().unwrap();
+    assert_eq!(propfind(new_token).await, StatusCode::MULTI_STATUS);
+    assert_eq!(propfind(token).await, StatusCode::NOT_FOUND);
 
-    // Upload shares cannot be reached through WebDAV.
-    let drop = create(
-        &app,
-        &session,
-        json!({"kind": "drop", "mount": "inbox", "path": "team"}),
-    )
-    .await;
-    assert_eq!(drop["links"], json!([{"kind": "web", "url": drop["url"]}]));
+    // Unknown deliveries, the web page itself and upload shares are refused.
+    for body in [
+        json!({"kind": "download", "mount": "files", "path": "docs", "deliveries": ["gopher"]}),
+        json!({"kind": "download", "mount": "files", "path": "docs", "deliveries": ["web"]}),
+        json!({"kind": "drop", "mount": "inbox", "path": "team", "deliveries": ["webdav"]}),
+    ] {
+        let res = create(body).await;
+        assert_eq!(res.status, StatusCode::BAD_REQUEST, "{}", res.text());
+    }
+    let res = update(plain_id, json!({"deliveries": ["gopher"]})).await;
+    assert_eq!(res.status, StatusCode::BAD_REQUEST);
+
+    // The change is in the audit log.
+    let events = app.state.db.list_audit(None, None, 100).await.unwrap();
+    assert!(
+        events
+            .iter()
+            .any(|e| e.action == "share.updated" && e.detail == "deliveries")
+    );
+}
+
+/// A server that does not offer WebDAV has nothing to switch on.
+#[cfg(feature = "delivery-webdav")]
+#[tokio::test]
+async fn deliveries_the_server_does_not_offer_cannot_be_chosen() {
+    let app = TestApp::without_webdav().await;
+    let session = app.login().await;
+    let me = get("/api/me")
+        .cookie(&session)
+        .send(&app.admin)
+        .await
+        .json();
+    assert_eq!(me["deliveries"], json!([]));
+    let res = req(Method::POST, "/api/shares")
+        .cookie(&session)
+        .json(json!({
+            "kind": "download", "mount": "files", "path": "docs", "deliveries": ["webdav"],
+        }))
+        .send(&app.admin)
+        .await;
+    assert_eq!(res.status, StatusCode::BAD_REQUEST);
 }
 
 #[tokio::test]

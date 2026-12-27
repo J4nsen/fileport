@@ -20,6 +20,14 @@ impl Stamp {
     }
 }
 
+/// How to use a share through WebDAV, shown if that is switched on for it.
+pub struct WebDavHint {
+    /// The address of the share's WebDAV folder.
+    pub url: String,
+    /// Whether the share is protected by a password.
+    pub password: bool,
+}
+
 pub struct Crumb {
     pub label: String,
     pub href: String,
@@ -52,6 +60,7 @@ pub struct DirPage<'a> {
     pub parent_href: Option<String>,
     pub rows: Vec<Row>,
     pub truncated: bool,
+    pub webdav: Option<WebDavHint>,
 }
 
 #[derive(Template)]
@@ -68,6 +77,7 @@ pub struct FilePage<'a> {
     pub expires: Option<Stamp>,
     pub downloads_left: Option<i64>,
     pub href: String,
+    pub webdav: Option<WebDavHint>,
 }
 
 #[derive(Template)]

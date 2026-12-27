@@ -4,8 +4,8 @@
 mod common;
 
 use axum::http::{Method, StatusCode};
-use common::{Req, TestApp, get, req};
-use fileport_server::db::ShareKind;
+use common::{PUBLIC_URL, Req, TestApp, get, req};
+use fileport_server::db::ShareSettings;
 use fileport_server::util::now;
 
 fn propfind(uri: &str, depth: &str) -> Req {
@@ -39,10 +39,85 @@ async fn download_count(app: &TestApp, id: &str) -> i64 {
         .download_count
 }
 
+/// The settings of a share as they are stored.
+async fn settings_of(app: &TestApp, id: &str) -> ShareSettings {
+    let share = app.state.db.share_by_id(id).await.unwrap().unwrap();
+    ShareSettings {
+        label: share.label,
+        password_hash: share.password_hash,
+        expires_at: share.expires_at,
+        max_downloads: share.max_downloads,
+        drop_max_file_bytes: share.drop_max_file_bytes,
+        drop_max_total_bytes: share.drop_max_total_bytes,
+        drop_max_files: share.drop_max_files,
+        deliveries: share.deliveries,
+    }
+}
+
+/// WebDAV is switched on share by share.
 #[tokio::test]
-async fn webdav_is_off_unless_enabled() {
+async fn only_shares_with_webdav_switched_on_are_served() {
     let app = TestApp::new().await;
-    let (token, _) = app.dir_share("docs").await;
+    let kinds: Vec<_> = app.state.deliveries.iter().map(|d| d.kind()).collect();
+    assert_eq!(kinds, ["web", "webdav"]);
+
+    let (plain, plain_id) = app.dir_share("docs").await;
+    let (dav, _) = app.dav_share("docs", true, |_| {}).await;
+    for request in [
+        propfind(&format!("/dav/{plain}/"), "1"),
+        propfind(&format!("/dav/{plain}"), "0"),
+        get(&format!("/dav/{plain}/a.txt")),
+        get(&format!("/dav/{plain}/")),
+    ] {
+        let res = request.send(&app.public).await;
+        assert_eq!(res.status, StatusCode::NOT_FOUND);
+    }
+    let list = propfind(&format!("/dav/{dav}/"), "1")
+        .send(&app.public)
+        .await;
+    assert_eq!(list.status, StatusCode::MULTI_STATUS);
+    // Both have their web page.
+    for token in [&plain, &dav] {
+        let page = get(&format!("/s/{token}")).send(&app.public).await;
+        assert_eq!(page.status, StatusCode::OK);
+    }
+
+    // Switching it on and off takes effect at once.
+    let mut settings = settings_of(&app, &plain_id).await;
+    settings.deliveries = vec!["webdav".into()];
+    assert!(
+        app.state
+            .db
+            .update_share(&plain_id, &settings)
+            .await
+            .unwrap()
+    );
+    let list = propfind(&format!("/dav/{plain}/"), "1")
+        .send(&app.public)
+        .await;
+    assert_eq!(list.status, StatusCode::MULTI_STATUS);
+    settings.deliveries.clear();
+    assert!(
+        app.state
+            .db
+            .update_share(&plain_id, &settings)
+            .await
+            .unwrap()
+    );
+    let list = propfind(&format!("/dav/{plain}/"), "1")
+        .send(&app.public)
+        .await;
+    assert_eq!(list.status, StatusCode::NOT_FOUND);
+}
+
+/// A server can do without WebDAV altogether; then it does not matter what
+/// is stored for a share.
+#[tokio::test]
+async fn the_server_can_do_without_webdav() {
+    let app = TestApp::without_webdav().await;
+    let kinds: Vec<_> = app.state.deliveries.iter().map(|d| d.kind()).collect();
+    assert_eq!(kinds, ["web"]);
+    let (token, _) = app.dav_share("docs", true, |_| {}).await;
     for request in [
         propfind(&format!("/dav/{token}/"), "1"),
         get(&format!("/dav/{token}/a.txt")),
@@ -53,22 +128,16 @@ async fn webdav_is_off_unless_enabled() {
             StatusCode::NOT_FOUND
         );
     }
-    let kinds: Vec<_> = app.state.deliveries.iter().map(|d| d.kind()).collect();
-    assert_eq!(kinds, ["web"]);
-
-    let app = TestApp::with_webdav().await;
-    let kinds: Vec<_> = app.state.deliveries.iter().map(|d| d.kind()).collect();
-    assert_eq!(kinds, ["web", "webdav"]);
-    // The web pages are unaffected.
-    let (token, _) = app.dir_share("docs").await;
+    // The web page is unaffected and does not mention WebDAV.
     let page = get(&format!("/s/{token}")).send(&app.public).await;
     assert_eq!(page.status, StatusCode::OK);
+    assert!(!page.text().contains("/dav/"));
 }
 
 #[tokio::test]
 async fn folders_are_listed() {
-    let app = TestApp::with_webdav().await;
-    let (token, id) = app.dir_share("docs").await;
+    let app = TestApp::new().await;
+    let (token, id) = app.dav_share("docs", true, |_| {}).await;
     let base = format!("/dav/{token}");
 
     let res = propfind(&format!("{base}/"), "1").send(&app.public).await;
@@ -148,8 +217,8 @@ async fn folders_are_listed() {
 
 #[tokio::test]
 async fn files_are_served_with_resume() {
-    let app = TestApp::with_webdav().await;
-    let (token, _) = app.dir_share("docs").await;
+    let app = TestApp::new().await;
+    let (token, _) = app.dav_share("docs", true, |_| {}).await;
     let base = format!("/dav/{token}");
 
     let res = get(&format!("{base}/a.txt")).send(&app.public).await;
@@ -221,8 +290,8 @@ async fn files_are_served_with_resume() {
 
 #[tokio::test]
 async fn a_file_share_is_a_folder_with_one_file() {
-    let app = TestApp::with_webdav().await;
-    let (token, _) = app.file_share("hello.txt").await;
+    let app = TestApp::new().await;
+    let (token, _) = app.dav_share("hello.txt", false, |_| {}).await;
     let base = format!("/dav/{token}");
 
     let res = propfind(&format!("{base}/"), "1").send(&app.public).await;
@@ -251,7 +320,7 @@ async fn a_file_share_is_a_folder_with_one_file() {
     }
 
     // A share of a whole mount is named after the mount.
-    let (token, _) = app.dir_share("").await;
+    let (token, _) = app.dav_share("", true, |_| {}).await;
     let res = propfind(&format!("/dav/{token}/"), "1")
         .send(&app.public)
         .await;
@@ -263,8 +332,8 @@ async fn a_file_share_is_a_folder_with_one_file() {
 
 #[tokio::test]
 async fn nothing_can_be_changed() {
-    let app = TestApp::with_webdav().await;
-    let (token, _) = app.dir_share("docs").await;
+    let app = TestApp::new().await;
+    let (token, _) = app.dav_share("docs", true, |_| {}).await;
     for method in [
         "PUT",
         "DELETE",
@@ -306,8 +375,10 @@ async fn nothing_can_be_changed() {
     assert_eq!(options.header("allow"), "OPTIONS, GET, HEAD, PROPFIND");
 
     // Upload shares are not reachable through WebDAV at all, even though
-    // their mount is writable.
-    let (drop, _) = app.drop_share("team", |_| {}).await;
+    // their mount is writable, and whatever is stored for them.
+    let (drop, _) = app
+        .drop_share("team", |s| s.deliveries = vec!["webdav".into()])
+        .await;
     for request in [
         propfind(&format!("/dav/{drop}/"), "1"),
         get(&format!("/dav/{drop}/x.txt")),
@@ -327,20 +398,16 @@ async fn nothing_can_be_changed() {
 
 #[tokio::test]
 async fn dead_links_are_dead_here_too() {
-    let app = TestApp::with_webdav().await;
+    let app = TestApp::new().await;
     let unknown = fileport_server::security::crypto::random_token();
     let (revoked, _) = app
-        .share(ShareKind::Download, "files", "docs", true, |s| {
-            s.revoked_at = Some(now() - 1)
-        })
+        .dav_share("docs", true, |s| s.revoked_at = Some(now() - 1))
         .await;
     let (expired, _) = app
-        .share(ShareKind::Download, "files", "docs", true, |s| {
-            s.expires_at = Some(now() - 1)
-        })
+        .dav_share("docs", true, |s| s.expires_at = Some(now() - 1))
         .await;
     let (used_up, _) = app
-        .share(ShareKind::Download, "files", "docs", true, |s| {
+        .dav_share("docs", true, |s| {
             s.max_downloads = Some(2);
             s.download_count = 2;
         })
@@ -373,9 +440,7 @@ async fn the_password_is_asked_for_with_basic_auth() {
     .await;
     let hash = app.state.passwords.hash("open sesame").await.unwrap();
     let (token, id) = app
-        .share(ShareKind::Download, "files", "docs", true, |s| {
-            s.password_hash = Some(hash.clone())
-        })
+        .dav_share("docs", true, |s| s.password_hash = Some(hash.clone()))
         .await;
     let base = format!("/dav/{token}");
     let actions = || async {
@@ -457,15 +522,8 @@ async fn the_password_is_asked_for_with_basic_auth() {
 
     // Changing the password locks everyone out again.
     let new_hash = app.state.passwords.hash("new password").await.unwrap();
-    let settings = fileport_server::db::ShareSettings {
-        label: String::new(),
-        password_hash: Some(new_hash),
-        expires_at: None,
-        max_downloads: None,
-        drop_max_file_bytes: None,
-        drop_max_total_bytes: None,
-        drop_max_files: None,
-    };
+    let mut settings = settings_of(&app, &id).await;
+    settings.password_hash = Some(new_hash);
     assert!(app.state.db.update_share(&id, &settings).await.unwrap());
     let old = propfind(&format!("{base}/"), "1")
         .header("authorization", &basic("x", "open sesame"))
@@ -477,11 +535,9 @@ async fn the_password_is_asked_for_with_basic_auth() {
 
 #[tokio::test]
 async fn one_client_is_one_download() {
-    let app = TestApp::with_webdav().await;
+    let app = TestApp::new().await;
     let (token, id) = app
-        .share(ShareKind::Download, "files", "docs", true, |s| {
-            s.max_downloads = Some(2)
-        })
+        .dav_share("docs", true, |s| s.max_downloads = Some(2))
         .await;
     let base = format!("/dav/{token}");
     let first = "198.51.100.10:1";
@@ -550,4 +606,56 @@ async fn one_client_is_one_download() {
     assert_eq!(downloads.len(), 2);
     assert!(downloads.contains(&("198.51.100.10", "webdav")));
     assert!(downloads.contains(&("198.51.100.20", "webdav")));
+}
+
+/// The share page tells visitors how to use the share through WebDAV, and
+/// only those who may see the share.
+#[tokio::test]
+async fn the_share_page_tells_visitors_the_address() {
+    let app = TestApp::new().await;
+    let address = |token: &str| format!("{PUBLIC_URL}/dav/{token}/");
+
+    // Folder and file pages, in the visitor's language.
+    let (folder, _) = app.dav_share("docs", true, |_| {}).await;
+    let page = get(&format!("/s/{folder}")).send(&app.public).await.text();
+    assert!(page.contains(&format!("value=\"{}\"", address(&folder))));
+    assert!(page.contains(&format!(
+        "rclone sync :webdav: ./target --webdav-url {}",
+        address(&folder)
+    )));
+    assert!(!page.contains("--webdav-user"));
+    // The address is that of the share, also on the page of a subfolder.
+    let deep = get(&format!("/s/{folder}?path=deep"))
+        .send(&app.public)
+        .await
+        .text();
+    assert!(deep.contains(&format!("value=\"{}\"", address(&folder))));
+    let german = get(&format!("/s/{folder}"))
+        .header("accept-language", "de")
+        .send(&app.public)
+        .await
+        .text();
+    assert!(german.contains("WebDAV-Adresse") && german.contains("./ziel"));
+    let (file, _) = app.dav_share("hello.txt", false, |_| {}).await;
+    let page = get(&format!("/s/{file}")).send(&app.public).await.text();
+    assert!(page.contains(&address(&file)));
+
+    // A protected share shows it after the password, with the sign-in hint.
+    let hash = app.state.passwords.hash("open sesame").await.unwrap();
+    let (locked, _) = app
+        .dav_share("docs", true, |s| s.password_hash = Some(hash))
+        .await;
+    let before = get(&format!("/s/{locked}")).send(&app.public).await;
+    assert!(!before.text().contains("/dav/"));
+    let unlocked = req(Method::POST, &format!("/s/{locked}/unlock"))
+        .form("password=open+sesame")
+        .send(&app.public)
+        .await;
+    let cookie = unlocked.cookies();
+    let page = get(&format!("/s/{locked}"))
+        .cookie(&cookie)
+        .send(&app.public)
+        .await
+        .text();
+    assert!(page.contains(&address(&locked)) && page.contains("--webdav-user"));
 }

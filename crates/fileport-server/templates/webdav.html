@@ -1,0 +1,15 @@
+{% if let Some(dav) = webdav %}
+<details class="card more">
+  <summary>{{ t.webdav_title }}</summary>
+  <div class="more-body">
+    <p>{{ t.webdav_intro }}</p>
+    <label class="copyfield">
+      <span>{{ t.webdav_address }}</span>
+      <span class="copyrow"><input type="text" readonly value="{{ dav.url }}"><button class="btn" type="button" data-copy="{{ dav.url }}" data-done="{{ t.copied }}">{{ t.copy }}</button></span>
+    </label>
+    <p>{{ t.webdav_rclone }}</p>
+    <pre class="cmd"><code>rclone sync :webdav: {{ t.webdav_target }} --webdav-url {{ dav.url }}</code></pre>
+    {% if dav.password %}<p>{{ t.webdav_password }}</p>{% endif %}
+  </div>
+</details>
+{% endif %}

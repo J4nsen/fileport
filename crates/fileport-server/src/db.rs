@@ -75,6 +75,22 @@ pub struct Share {
     /// The share token, encrypted (see `TokenVault`). `None` for shares
     /// created before links were kept.
     pub token_sealed: Option<String>,
+    /// Kinds of the optional deliveries switched on for this share, see
+    /// [`crate::delivery`].
+    pub deliveries: Vec<String>,
+}
+
+/// The stored form of [`Share::deliveries`].
+fn join_deliveries(kinds: &[String]) -> String {
+    kinds.join(",")
+}
+
+fn split_deliveries(stored: &str) -> Vec<String> {
+    stored
+        .split(',')
+        .filter(|kind| !kind.is_empty())
+        .map(str::to_owned)
+        .collect()
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -128,6 +144,7 @@ impl Share {
             created_at: row.try_get("created_at")?,
             revoked_at: row.try_get("revoked_at")?,
             token_sealed: row.try_get("token_sealed")?,
+            deliveries: split_deliveries(&row.try_get::<String, _>("deliveries")?),
         })
     }
 }
@@ -142,6 +159,7 @@ pub struct ShareSettings {
     pub drop_max_file_bytes: Option<i64>,
     pub drop_max_total_bytes: Option<i64>,
     pub drop_max_files: Option<i64>,
+    pub deliveries: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -181,7 +199,7 @@ macro_rules! select_shares {
             "SELECT id, kind, mount, path, is_dir, label, password_hash, expires_at, \
              max_downloads, download_count, drop_max_file_bytes, drop_max_total_bytes, \
              drop_max_files, upload_count, upload_bytes, created_by, created_by_name, \
-             created_at, revoked_at, token_sealed FROM shares ",
+             created_at, revoked_at, token_sealed, deliveries FROM shares ",
             $tail
         )
     };
@@ -260,9 +278,9 @@ impl Db {
             "INSERT INTO shares (id, token_hash, kind, mount, path, is_dir, label, password_hash, \
              expires_at, max_downloads, download_count, drop_max_file_bytes, drop_max_total_bytes, \
              drop_max_files, upload_count, upload_bytes, created_by, created_by_name, created_at, \
-             revoked_at, token_sealed) \
+             revoked_at, token_sealed, deliveries) \
              VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, \
-             $18, $19, $20, $21)",
+             $18, $19, $20, $21, $22)",
         )
         .bind(&share.id)
         .bind(token_hash)
@@ -285,6 +303,7 @@ impl Db {
         .bind(share.created_at)
         .bind(share.revoked_at)
         .bind(&share.token_sealed)
+        .bind(join_deliveries(&share.deliveries))
         .execute(&self.pool)
         .await?;
         Ok(())
@@ -318,7 +337,8 @@ impl Db {
     pub async fn update_share(&self, id: &str, s: &ShareSettings) -> Result<bool> {
         let result = sqlx::query(
             "UPDATE shares SET label = $1, password_hash = $2, expires_at = $3, max_downloads = $4, \
-             drop_max_file_bytes = $5, drop_max_total_bytes = $6, drop_max_files = $7 WHERE id = $8",
+             drop_max_file_bytes = $5, drop_max_total_bytes = $6, drop_max_files = $7, \
+             deliveries = $8 WHERE id = $9",
         )
         .bind(&s.label)
         .bind(&s.password_hash)
@@ -327,6 +347,7 @@ impl Db {
         .bind(s.drop_max_file_bytes)
         .bind(s.drop_max_total_bytes)
         .bind(s.drop_max_files)
+        .bind(join_deliveries(&s.deliveries))
         .bind(id)
         .execute(&self.pool)
         .await?;

@@ -48,6 +48,8 @@ pub async fn me(
         "email": user.email,
         "public_url": state.config.server.public_url,
         "upload_max_file_bytes": state.config.limits.upload_max_file_bytes,
+        // What can be switched on for a share besides its web page.
+        "deliveries": delivery::offers(&state),
         "version": env!("CARGO_PKG_VERSION"),
     }))
 }
@@ -140,6 +142,8 @@ pub struct ShareView {
     revoked_at: Option<i64>,
     /// Whether `GET /api/shares/{id}/link` can return the link.
     link_available: bool,
+    /// Kinds of the deliveries switched on besides the web page.
+    deliveries: Vec<String>,
 }
 
 impl ShareView {
@@ -166,8 +170,22 @@ impl ShareView {
             created_by_name: s.created_by_name,
             created_at: s.created_at,
             revoked_at: s.revoked_at,
+            deliveries: s.deliveries,
         }
     }
+}
+
+/// Checks the deliveries an administrator wants for a share.
+fn select_deliveries(
+    state: &AppState,
+    kind: ShareKind,
+    requested: &[String],
+) -> Result<Vec<String>, ApiError> {
+    delivery::select(state, kind, requested).map_err(|name| {
+        ApiError::invalid(format!(
+            "delivery {name:?} is not available for this kind of share"
+        ))
+    })
 }
 
 /// The share's token, if it was stored and can be decrypted with the
@@ -176,8 +194,6 @@ fn stored_token(state: &AppState, share: &Share) -> Option<String> {
     state.vault.open(&share.id, share.token_sealed.as_deref()?)
 }
 
-/// The link to the share page. The links of all deliveries, this one
-/// included, come from [`delivery::links`].
 fn share_url(state: &AppState, token: &str) -> String {
     format!("{}/s/{token}", state.config.server.public_url)
 }
@@ -274,6 +290,9 @@ pub struct CreateShare {
     drop_max_total_bytes: Option<i64>,
     #[serde(default)]
     drop_max_files: Option<i64>,
+    /// Deliveries to switch on besides the web page, e.g. `["webdav"]`.
+    #[serde(default)]
+    deliveries: Vec<String>,
 }
 
 pub async fn create_share(
@@ -322,6 +341,7 @@ pub async fn create_share(
             drop_max_file_bytes: req.drop_max_file_bytes,
             drop_max_total_bytes: req.drop_max_total_bytes,
             drop_max_files: req.drop_max_files,
+            deliveries: select_deliveries(&state, req.kind, &req.deliveries)?,
         },
         now,
     )?;
@@ -349,6 +369,7 @@ pub async fn create_share(
         created_by_name: user.name.clone(),
         created_at: now,
         revoked_at: None,
+        deliveries: settings.deliveries,
     };
     state.db.insert_share(&share, &sha256_hex(&token)).await?;
     metrics::counter!("fileport_shares_created_total", "kind" => share.kind.as_str()).increment(1);
@@ -364,10 +385,9 @@ pub async fn create_share(
 
     // The only time the link is ever returned: only its hash is stored.
     let url = share_url(&state, &token);
-    let links = delivery::links(&state, &share, &token);
     Ok((
         StatusCode::CREATED,
-        Json(json!({ "share": ShareView::new(&state, share, now), "url": url, "links": links })),
+        Json(json!({ "share": ShareView::new(&state, share, now), "url": url })),
     )
         .into_response())
 }
@@ -400,6 +420,9 @@ pub struct UpdateShare {
     drop_max_total_bytes: Option<Option<i64>>,
     #[serde(default, deserialize_with = "nullable")]
     drop_max_files: Option<Option<i64>>,
+    /// Replaces the deliveries switched on besides the web page.
+    #[serde(default)]
+    deliveries: Option<Vec<String>>,
 }
 
 pub async fn update_share(
@@ -448,6 +471,19 @@ pub async fn update_share(
         changed.push("upload limits");
     }
 
+    // Unchanged deliveries are kept as they are, also if the server no
+    // longer offers one of them.
+    let deliveries = match req.deliveries {
+        Some(requested) => {
+            let selected = select_deliveries(&state, share.kind, &requested)?;
+            if selected != share.deliveries {
+                changed.push("deliveries");
+            }
+            selected
+        }
+        None => share.deliveries.clone(),
+    };
+
     // An unchanged expiry in the past is fine; only new values are checked.
     let expires_changed = req.expires_at.is_some();
     let settings = ShareSettings {
@@ -463,6 +499,7 @@ pub async fn update_share(
             .drop_max_total_bytes
             .unwrap_or(share.drop_max_total_bytes),
         drop_max_files: req.drop_max_files.unwrap_or(share.drop_max_files),
+        deliveries,
     };
     let settings = normalize(
         share.kind,
@@ -531,10 +568,7 @@ pub async fn share_link(
     state
         .audit(&user.actor(), "share.link_viewed", Some(&id), client.ip, "")
         .await;
-    Ok(Json(json!({
-        "url": share_url(&state, &token),
-        "links": delivery::links(&state, &share, &token),
-    })))
+    Ok(Json(json!({ "url": share_url(&state, &token) })))
 }
 
 /// Issues a new link for a share; the previous link stops working.
@@ -567,7 +601,6 @@ pub async fn rotate_share(
         .await?
         .ok_or_else(ApiError::not_found)?;
     Ok(Json(json!({
-        "links": delivery::links(&state, &share, &token),
         "share": ShareView::new(&state, share, util::now()),
         "url": share_url(&state, &token),
     })))

@@ -9,12 +9,13 @@ use axum::{Extension, Form};
 use fileport_core::{Entry, VPath};
 use serde::Deserialize;
 
-use super::pages::{Crumb, DirPage, DropPage, FilePage, Row, Stamp, UnlockPage};
+use super::pages::{Crumb, DirPage, DropPage, FilePage, Row, Stamp, UnlockPage, WebDavHint};
 use super::texts::Lang;
 use super::{PublicError, page};
 use crate::access::{self, AccessError};
 pub use crate::access::{Resolved, resolve};
 use crate::db::ShareKind;
+use crate::delivery;
 use crate::delivery::web::share_path;
 use crate::state::{AppState, Client};
 use crate::util::{self, encode_component, encode_path, format_size};
@@ -37,6 +38,17 @@ pub trait WebShare {
 
 fn unlock_cookie_name(r: &Resolved) -> String {
     format!("fpu_{}", r.share.id)
+}
+
+/// The hint for visitors if the share can also be used through WebDAV.
+fn webdav_hint(state: &AppState, r: &Resolved) -> Option<WebDavHint> {
+    delivery::links(state, &r.share, r.token())
+        .into_iter()
+        .find(|link| link.kind == "webdav")
+        .map(|link| WebDavHint {
+            url: link.url,
+            password: r.share.password_hash.is_some(),
+        })
 }
 
 fn expires(r: &Resolved) -> Option<Stamp> {
@@ -129,7 +141,9 @@ pub async fn landing(
                 .map_err(|_| PublicError::NotFound)?;
             let abs = r.target(&rel)?;
             let entries = r.mount.provider.list(&abs).await?;
-            Ok(page(StatusCode::OK, &dir_page(&r, &rel, entries, t, v)))
+            let mut tpl = dir_page(&r, &rel, entries, t, v);
+            tpl.webdav = webdav_hint(&state, &r);
+            Ok(page(StatusCode::OK, &tpl))
         }
         ShareKind::Download => {
             let entry = r.mount.provider.stat(&r.root).await?;
@@ -146,6 +160,7 @@ pub async fn landing(
                 modified: entry.modified.and_then(util::unix_seconds).map(Stamp::new),
                 expires: expires(&r),
                 downloads_left: r.downloads_left(),
+                webdav: webdav_hint(&state, &r),
             };
             Ok(page(StatusCode::OK, &tpl))
         }
@@ -247,6 +262,7 @@ fn dir_page<'a>(
         parent_href: rel.parent().map(|parent| browse_href(&base, &parent)),
         rows,
         truncated,
+        webdav: None,
     }
 }
 

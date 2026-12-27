@@ -42,4 +42,4 @@ networkPolicy:
 config:
   delivery:
     webdav:
-      enabled: true
+      enabled: false

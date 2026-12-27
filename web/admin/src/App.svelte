@@ -1,6 +1,7 @@
 <script lang="ts">
   import { api, ApiError, setUnauthorizedHandler, type Me } from "./lib/api";
   import Icon, { type IconName } from "./lib/Icon.svelte";
+  import { server } from "./lib/server.svelte";
   import { i18n, setLang, t } from "./lib/i18n.svelte";
   import { link, navigate, route, segments } from "./lib/router.svelte";
   import { toasts } from "./lib/toast.svelte";
@@ -20,7 +21,9 @@
   async function load() {
     session = { state: "loading" };
     try {
-      session = { state: "ok", me: await api.me() };
+      const me = await api.me();
+      server.deliveries = me.deliveries;
+      session = { state: "ok", me };
       // Return to the page that was open before the sign-in redirect.
       const back = sessionStorage.getItem(RETURN_KEY);
       sessionStorage.removeItem(RETURN_KEY);

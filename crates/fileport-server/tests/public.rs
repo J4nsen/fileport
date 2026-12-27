@@ -826,6 +826,7 @@ async fn password_protection() {
         drop_max_file_bytes: None,
         drop_max_total_bytes: None,
         drop_max_files: None,
+        deliveries: Vec::new(),
     };
     app.state.db.update_share(&id, &settings).await.unwrap();
     assert_eq!(

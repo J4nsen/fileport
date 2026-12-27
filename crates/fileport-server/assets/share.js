@@ -18,6 +18,20 @@
     }
   });
 
+  // Copy buttons; without scripting the text can be selected by hand.
+  document.querySelectorAll("[data-copy]").forEach(function (button) {
+    var label = button.textContent;
+    button.addEventListener("click", function () {
+      if (!navigator.clipboard) return;
+      navigator.clipboard.writeText(button.dataset.copy).then(function () {
+        button.textContent = button.dataset.done;
+        setTimeout(function () {
+          button.textContent = label;
+        }, 2000);
+      });
+    });
+  });
+
   var form = document.getElementById("drop");
   if (!form) return;
 

@@ -141,9 +141,9 @@ impl TestApp {
         Self::with_limits("").await
     }
 
-    /// With the WebDAV delivery switched on.
-    pub async fn with_webdav() -> TestApp {
-        Self::with_config("", "[delivery.webdav]\nenabled = true").await
+    /// On a server that does not offer WebDAV.
+    pub async fn without_webdav() -> TestApp {
+        Self::with_config("", "[delivery.webdav]\nenabled = false").await
     }
 
     /// `limits` is the body of the `[limits]` table.
@@ -247,6 +247,7 @@ impl TestApp {
             created_at: now(),
             revoked_at: None,
             token_sealed: None,
+            deliveries: Vec::new(),
         };
         edit(&mut share);
         let token = random_token();
@@ -266,6 +267,20 @@ impl TestApp {
     pub async fn dir_share(&self, path: &str) -> (String, String) {
         self.share(ShareKind::Download, "files", path, true, |_| {})
             .await
+    }
+
+    /// A download share with WebDAV switched on.
+    pub async fn dav_share(
+        &self,
+        path: &str,
+        is_dir: bool,
+        edit: impl FnOnce(&mut Share),
+    ) -> (String, String) {
+        self.share(ShareKind::Download, "files", path, is_dir, |share| {
+            share.deliveries = vec!["webdav".into()];
+            edit(share);
+        })
+        .await
     }
 
     pub async fn drop_share(&self, path: &str, edit: impl FnOnce(&mut Share)) -> (String, String) {

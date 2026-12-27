@@ -3,6 +3,7 @@
   import { api, type Share, type ShareKind, type ShareUpdate, type ShareWithUrl } from "./api";
   import Icon from "./Icon.svelte";
   import { formatTime, t } from "./i18n.svelte";
+  import { server } from "./server.svelte";
   import { toastError } from "./toast.svelte";
   import { untrack } from "svelte";
 
@@ -58,6 +59,13 @@
   let maxFile = $state(split(share?.drop_max_file_bytes));
   let maxTotal = $state(split(share?.drop_max_total_bytes));
 
+  // Other ways to reach the share than its page. Only what the server
+  // offers for this kind of share can be switched on.
+  const stored = share?.deliveries ?? [];
+  let deliveries = $state<string[]>([...stored]);
+  const offered = $derived(server.deliveries.filter((d) => d.share_kinds.includes(kind)).map((d) => d.kind));
+  const chosen = $derived(offered.filter((d) => deliveries.includes(d)));
+
   let busy = $state(false);
   let error = $state("");
 
@@ -109,6 +117,10 @@
     try {
       if (editing) {
         const update: ShareUpdate = { label, ...limits };
+        // Left alone unless changed, so that saving something else works
+        // even if the server no longer offers a delivery that is stored.
+        const before = offered.filter((d) => stored.includes(d));
+        if (chosen.join() !== before.join()) update.deliveries = chosen;
         const expires = expiresAt();
         if (expires !== undefined) update.expires_at = expires;
         if (passwordMode === "set") update.password = password;
@@ -122,6 +134,7 @@
           label,
           password: passwordMode === "set" ? password : null,
           expires_at: expiresAt() ?? null,
+          deliveries: chosen,
           ...limits,
         });
         oncreated?.(result, passwordMode === "set" ? password : "");
@@ -249,6 +262,16 @@
     </label>
   {/if}
 
+  {#if offered.includes("webdav")}
+    <label class="option">
+      <input type="checkbox" bind:group={deliveries} value="webdav" />
+      <span>
+        <strong>{t("share.webdav")}</strong>
+        <small>{t("share.webdav.hint")}</small>
+      </span>
+    </label>
+  {/if}
+
   {#if error}
     <p class="banner err" role="alert">{error}</p>
   {/if}
@@ -313,6 +336,34 @@
     gap: 2px;
   }
   .choice small {
+    color: var(--muted);
+  }
+  .option {
+    display: flex;
+    align-items: flex-start;
+    gap: 10px;
+    padding: 12px;
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    font-size: 0.85rem;
+    cursor: pointer;
+  }
+  .option:has(input:checked) {
+    border-color: var(--accent);
+    background: var(--accent-soft);
+  }
+  .option input {
+    flex: none;
+    width: 16px;
+    height: 16px;
+    margin: 2px 0 0;
+    accent-color: var(--accent);
+  }
+  .option span {
+    display: grid;
+    gap: 2px;
+  }
+  .option small {
     color: var(--muted);
   }
   .unit {

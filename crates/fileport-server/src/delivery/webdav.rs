@@ -2,8 +2,8 @@
 //!
 //! Lets tools that work file by file use a share, for example
 //! `rclone sync` to mirror a large folder, or the file managers of desktop
-//! systems. A share is the collection `/dav/<token>/`; a file share is a
-//! collection containing just that file.
+//! systems. It is switched on share by share. A share is the collection
+//! `/dav/<token>/`; a file share is a collection containing just that file.
 //!
 //! Only what is needed for reading exists (`OPTIONS`, `PROPFIND`, `GET`,
 //! `HEAD`): nothing can be changed through this delivery, also not on
@@ -30,9 +30,9 @@ use base64::engine::general_purpose::STANDARD;
 use fileport_core::{Entry, VPath};
 
 use super::web::share_path;
-use super::{Delivery, DeliveryFactory, no_options};
+use super::{Delivery, DeliveryFactory, no_options, serves};
 use crate::access::{self, AccessError, Resolved};
-use crate::db::{Share, ShareKind};
+use crate::db::ShareKind;
 use crate::public::PublicError;
 use crate::public::download::{file_etag, file_head};
 use crate::state::{AppState, Client};
@@ -74,8 +74,13 @@ impl Delivery for WebDav {
             .route("/dav/{token}/{*path}", any(below))
     }
 
-    fn link(&self, public_url: &str, share: &Share, token: &str) -> Option<String> {
-        (share.kind == ShareKind::Download).then(|| format!("{public_url}{}/", dav_path(token)))
+    /// Reading only, so upload shares have nothing to offer here.
+    fn supports(&self, kind: ShareKind) -> bool {
+        kind == ShareKind::Download
+    }
+
+    fn link(&self, public_url: &str, token: &str) -> String {
+        format!("{public_url}{}/", dav_path(token))
     }
 }
 
@@ -177,7 +182,8 @@ async fn handle(
     }
 
     let r = access::resolve(state, token).await?;
-    if r.share.kind != ShareKind::Download {
+    // Only shares WebDAV was switched on for exist here.
+    if !serves(&WebDav, &r.share) {
         return Err(PublicError::NotFound);
     }
     // Once the download limit is reached, only a client whose download was

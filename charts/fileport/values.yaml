@@ -92,13 +92,15 @@ config:
   #   upload_max_file_bytes: 10737418240
   #   audit_retention_days: 365
   limits: {}
-  # Ways to reach a share besides its web page.
+  # Ways to reach a share besides its web page. They are switched on share
+  # by share in the admin interface; this decides what the server offers.
   delivery:
     # Read-only WebDAV at /dav/<token>/ on the public host, for syncing
     # folders with rclone or mounting them in a file manager. Uses the same
-    # links, passwords, expiry and download limits as the web pages.
+    # links, passwords, expiry and download limits as the web pages. With
+    # false it cannot be switched on for any share.
     webdav:
-      enabled: false
+      enabled: true
 
 oidc:
   # Issuer URL of the OpenID Connect provider (required), e.g.
