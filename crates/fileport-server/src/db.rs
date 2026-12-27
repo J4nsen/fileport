@@ -72,6 +72,9 @@ pub struct Share {
     pub created_by_name: String,
     pub created_at: i64,
     pub revoked_at: Option<i64>,
+    /// The share token, encrypted (see `TokenVault`). `None` for shares
+    /// created before links were kept.
+    pub token_sealed: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -124,6 +127,7 @@ impl Share {
             created_by_name: row.try_get("created_by_name")?,
             created_at: row.try_get("created_at")?,
             revoked_at: row.try_get("revoked_at")?,
+            token_sealed: row.try_get("token_sealed")?,
         })
     }
 }
@@ -177,7 +181,7 @@ macro_rules! select_shares {
             "SELECT id, kind, mount, path, is_dir, label, password_hash, expires_at, \
              max_downloads, download_count, drop_max_file_bytes, drop_max_total_bytes, \
              drop_max_files, upload_count, upload_bytes, created_by, created_by_name, \
-             created_at, revoked_at FROM shares ",
+             created_at, revoked_at, token_sealed FROM shares ",
             $tail
         )
     };
@@ -256,9 +260,9 @@ impl Db {
             "INSERT INTO shares (id, token_hash, kind, mount, path, is_dir, label, password_hash, \
              expires_at, max_downloads, download_count, drop_max_file_bytes, drop_max_total_bytes, \
              drop_max_files, upload_count, upload_bytes, created_by, created_by_name, created_at, \
-             revoked_at) \
+             revoked_at, token_sealed) \
              VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, \
-             $18, $19, $20)",
+             $18, $19, $20, $21)",
         )
         .bind(&share.id)
         .bind(token_hash)
@@ -280,6 +284,7 @@ impl Db {
         .bind(&share.created_by_name)
         .bind(share.created_at)
         .bind(share.revoked_at)
+        .bind(&share.token_sealed)
         .execute(&self.pool)
         .await?;
         Ok(())
@@ -329,12 +334,19 @@ impl Db {
     }
 
     /// Replaces the secret of a share; the old link stops working.
-    pub async fn rotate_share_token(&self, id: &str, token_hash: &str) -> Result<bool> {
-        let result = sqlx::query("UPDATE shares SET token_hash = $1 WHERE id = $2")
-            .bind(token_hash)
-            .bind(id)
-            .execute(&self.pool)
-            .await?;
+    pub async fn rotate_share_token(
+        &self,
+        id: &str,
+        token_hash: &str,
+        token_sealed: &str,
+    ) -> Result<bool> {
+        let result =
+            sqlx::query("UPDATE shares SET token_hash = $1, token_sealed = $2 WHERE id = $3")
+                .bind(token_hash)
+                .bind(token_sealed)
+                .bind(id)
+                .execute(&self.pool)
+                .await?;
         Ok(result.rows_affected() > 0)
     }
 

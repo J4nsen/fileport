@@ -6,6 +6,8 @@ use argon2::Argon2;
 use argon2::password_hash::{PasswordHasher, PasswordVerifier};
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use chacha20poly1305::aead::{Aead, Payload};
+use chacha20poly1305::{XChaCha20Poly1305, XNonce};
 use hmac::{Hmac, KeyInit, Mac};
 use sha2::{Digest, Sha256};
 use tokio::sync::Semaphore;
@@ -113,6 +115,79 @@ impl Signer {
     }
 }
 
+/// Encrypts share tokens for storage, so that the admin interface can show
+/// a share's link again after it was created.
+///
+/// Requests are still authenticated through the token's hash alone. The
+/// encrypted copy only serves administrators; without the server's secret
+/// key (which is not in the database) it reveals nothing, so a leaked
+/// database or backup still contains no usable links.
+#[derive(Clone)]
+pub struct TokenVault {
+    cipher: Arc<XChaCha20Poly1305>,
+}
+
+/// Version prefix of the sealed format: `v1.<base64url(nonce || ciphertext)>`.
+const SEALED_PREFIX: &str = "v1.";
+const NONCE_LEN: usize = 24;
+
+impl TokenVault {
+    /// Derives the encryption key from the configured secret.
+    pub fn new(secret: &str) -> Self {
+        let mut mac = Hmac::<Sha256>::new_from_slice(secret.as_bytes())
+            .expect("HMAC accepts keys of any length");
+        mac.update(b"fileport/share-token-encryption/v1");
+        let key = mac.finalize().into_bytes();
+        TokenVault {
+            cipher: Arc::new(
+                XChaCha20Poly1305::new_from_slice(&key).expect("the derived key has 32 bytes"),
+            ),
+        }
+    }
+
+    /// Encrypts `token` for the share `share_id`. The ciphertext is bound to
+    /// that share: it cannot be opened when copied to another row.
+    pub fn seal(&self, share_id: &str, token: &str) -> String {
+        let nonce = random_bytes::<NONCE_LEN>();
+        let ciphertext = self
+            .cipher
+            .encrypt(
+                &XNonce::from(nonce),
+                Payload {
+                    msg: token.as_bytes(),
+                    aad: share_id.as_bytes(),
+                },
+            )
+            .expect("encrypting a short message cannot fail");
+        let mut raw = nonce.to_vec();
+        raw.extend_from_slice(&ciphertext);
+        format!("{SEALED_PREFIX}{}", URL_SAFE_NO_PAD.encode(raw))
+    }
+
+    /// Recovers the token. `None` if the value was sealed with another
+    /// secret key, belongs to another share or is damaged.
+    pub fn open(&self, share_id: &str, sealed: &str) -> Option<String> {
+        let raw = URL_SAFE_NO_PAD
+            .decode(sealed.strip_prefix(SEALED_PREFIX)?)
+            .ok()?;
+        let (nonce, ciphertext) = raw.split_at_checked(NONCE_LEN)?;
+        let nonce: [u8; NONCE_LEN] = nonce.try_into().ok()?;
+        let token = self
+            .cipher
+            .decrypt(
+                &XNonce::from(nonce),
+                Payload {
+                    msg: ciphertext,
+                    aad: share_id.as_bytes(),
+                },
+            )
+            .ok()?;
+        String::from_utf8(token)
+            .ok()
+            .filter(|t| looks_like_token(t))
+    }
+}
+
 /// Argon2id password hashing, off the async runtime and with bounded
 /// concurrency: every computation needs ~19 MiB and a few dozen
 /// milliseconds of CPU, which would otherwise be an easy way to exhaust the
@@ -180,6 +255,27 @@ impl PasswordHasherPool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sealed_tokens_open_only_with_the_same_key_and_share() {
+        let vault = TokenVault::new("a-secret-key-with-at-least-32-characters");
+        let token = random_token();
+        let sealed = vault.seal("share-1", &token);
+        assert!(!sealed.contains(&token));
+        assert_ne!(sealed, vault.seal("share-1", &token), "nonces are random");
+        assert_eq!(vault.open("share-1", &sealed), Some(token));
+
+        assert_eq!(vault.open("share-2", &sealed), None);
+        let other = TokenVault::new("another-secret-key-with-32-characters!");
+        assert_eq!(other.open("share-1", &sealed), None);
+        let mut damaged = sealed.clone();
+        damaged.pop();
+        damaged.push(if sealed.ends_with('A') { 'B' } else { 'A' });
+        assert_eq!(vault.open("share-1", &damaged), None);
+        for garbage in ["", "v1.", "v1.AAAA", "v2.AAAA", "not base64 at all"] {
+            assert_eq!(vault.open("share-1", garbage), None);
+        }
+    }
 
     #[test]
     fn tokens_are_unique_and_well_formed() {

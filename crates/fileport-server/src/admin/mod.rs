@@ -33,6 +33,7 @@ pub fn router(state: AppState) -> Router {
                 .patch(api::update_share)
                 .delete(api::delete_share),
         )
+        .route("/shares/{id}/link", get(api::share_link))
         .route("/shares/{id}/revoke", post(api::revoke_share))
         .route("/shares/{id}/rotate", post(api::rotate_share))
         .route("/audit", get(api::audit))

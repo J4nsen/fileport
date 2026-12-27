@@ -4,6 +4,8 @@ mod common;
 
 use axum::http::{Method, StatusCode};
 use common::{ADMIN_URL, PUBLIC_URL, TestApp, get, req};
+use fileport_server::db::ShareKind;
+use fileport_server::security::crypto::{TokenVault, random_token};
 use fileport_server::util::now;
 use serde_json::json;
 
@@ -241,7 +243,8 @@ async fn share_lifecycle() {
     assert_eq!(body["share"]["status"], "active");
     assert_eq!(body["share"]["has_password"], false);
     assert_eq!(body["share"]["created_by_name"], "Ada Admin");
-    // Neither the token nor its hash is ever returned again.
+    // The share itself never contains the token or its hash; the link has
+    // an endpoint of its own.
     let fetched = get(&format!("/api/shares/{id}"))
         .cookie(&session)
         .send(&app.admin)
@@ -367,6 +370,103 @@ async fn share_lifecycle() {
             "{uri}"
         );
     }
+}
+
+#[tokio::test]
+async fn share_links_can_be_retrieved_later() {
+    let app = TestApp::new().await;
+    let session = app.login().await;
+    let link_of = |id: &str| {
+        let (router, session, uri) = (
+            app.admin.clone(),
+            session.clone(),
+            format!("/api/shares/{id}/link"),
+        );
+        async move { get(&uri).cookie(&session).send(&router).await }
+    };
+
+    let created = req(Method::POST, "/api/shares")
+        .cookie(&session)
+        .json(json!({"kind": "download", "mount": "files", "path": "hello.txt"}))
+        .send(&app.admin)
+        .await
+        .json();
+    let id = created["share"]["id"].as_str().unwrap().to_owned();
+    let url = created["url"].as_str().unwrap().to_owned();
+    assert_eq!(created["share"]["link_available"], true);
+
+    // Only for administrators, and never on the public listener.
+    let uri = format!("/api/shares/{id}/link");
+    assert_eq!(
+        get(&uri).send(&app.admin).await.status,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        get(&uri).cookie(&session).send(&app.public).await.status,
+        StatusCode::NOT_FOUND
+    );
+
+    let res = link_of(&id).await;
+    assert_eq!(res.status, StatusCode::OK);
+    assert_eq!(res.json()["url"], url);
+    assert_eq!(res.header("cache-control"), "no-store");
+    let audit = get(&format!("/api/audit?share_id={id}"))
+        .cookie(&session)
+        .send(&app.admin)
+        .await
+        .json();
+    assert!(
+        audit
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["action"] == "share.link_viewed"),
+        "retrieving a link is audited"
+    );
+
+    // After a renewal the stored link is the new one.
+    let rotated = req(Method::POST, &format!("/api/shares/{id}/rotate"))
+        .cookie(&session)
+        .json(json!({}))
+        .send(&app.admin)
+        .await
+        .json();
+    assert_ne!(rotated["url"], url);
+    assert_eq!(link_of(&id).await.json()["url"], rotated["url"]);
+    let link = rotated["url"]
+        .as_str()
+        .unwrap()
+        .strip_prefix(PUBLIC_URL)
+        .unwrap()
+        .to_owned();
+    assert_eq!(get(&link).send(&app.public).await.status, StatusCode::OK);
+
+    // Shares from before links were stored, and links sealed with another
+    // secret key or copied from another share, are reported as unavailable.
+    let (_, legacy) = app.file_share("hello.txt").await;
+    let other_key = TokenVault::new("another-secret-key-0123456789abcdef-0123456789");
+    let (_, foreign) = app
+        .share(ShareKind::Download, "files", "hello.txt", false, |s| {
+            s.token_sealed = Some(other_key.seal(&s.id, &random_token()));
+        })
+        .await;
+    let (_, copied) = app
+        .share(ShareKind::Download, "files", "hello.txt", false, |s| {
+            s.token_sealed = Some(app.state.vault.seal(&id, &random_token()));
+        })
+        .await;
+    for other in [&legacy, &foreign, &copied] {
+        let res = link_of(other).await;
+        assert_eq!(res.status, StatusCode::CONFLICT);
+        assert_eq!(res.json()["error"], "link_unavailable");
+        let view = get(&format!("/api/shares/{other}"))
+            .cookie(&session)
+            .send(&app.admin)
+            .await
+            .json();
+        assert_eq!(view["link_available"], false);
+    }
+    assert_eq!(link_of("nope").await.status, StatusCode::NOT_FOUND);
 }
 
 #[tokio::test]

@@ -15,6 +15,7 @@
 
   let editing = $state<Share | null>(null);
   let renewed = $state<string | null>(null);
+  let shown = $state<{ share: Share; url: string } | null>(null);
   let history = $state<{ share: Share; entries: AuditEntry[] | null } | null>(null);
 
   async function load() {
@@ -60,6 +61,14 @@
     }
     const max = s.drop_max_files == null ? "" : ` / ${s.drop_max_files}`;
     return `${t("shares.uploads")}: ${s.upload_count}${max} · ${formatSize(s.upload_bytes)}`;
+  }
+
+  async function showLink(s: Share) {
+    try {
+      shown = { share: s, url: (await api.shareLink(s.id)).url };
+    } catch (e) {
+      toastError(e);
+    }
   }
 
   async function rotate(s: Share) {
@@ -162,6 +171,15 @@
               <td class="when">{formatTime(s.created_at)}<br /><small>{s.created_by_name}</small></td>
               <td class="num">
                 <div class="acts">
+                  <button
+                    class="iconbtn"
+                    title={s.link_available ? t("shares.link") : t("shares.link.unavailable")}
+                    aria-label={t("shares.link")}
+                    disabled={!s.link_available}
+                    onclick={() => showLink(s)}
+                  >
+                    <Icon name="link" />
+                  </button>
                   <button class="iconbtn" title={t("shares.history")} aria-label={t("shares.history")} onclick={() => showHistory(s)}>
                     <Icon name="history" />
                   </button>
@@ -209,6 +227,16 @@
         editing = null;
         toast(t("shares.saved"));
       }}
+    />
+  </Modal>
+{/if}
+
+{#if shown}
+  <Modal title={`${t("share.link")}: ${title(shown.share)}`} onclose={() => (shown = null)}>
+    <ShareResult
+      url={shown.url}
+      info={shown.share.has_password ? t("share.passwordNotShown") : undefined}
+      onclose={() => (shown = null)}
     />
   </Modal>
 {/if}

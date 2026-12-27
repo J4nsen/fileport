@@ -16,6 +16,7 @@ async-trait = "0.1.95"
 axum = { version = "0.8.9", features = ["http2", "multipart"] }
 base64 = "0.23.1"
 bytes = "1.12.2"
+chacha20poly1305 = "0.11.0"
 fileport-core = { version = "0.1.0", path = "../fileport-core" }
 fileport-provider-local = { version = "0.1.0", path = "../fileport-provider-local", optional = true }
 fileport-zip = { version = "0.1.0", path = "../fileport-zip" }

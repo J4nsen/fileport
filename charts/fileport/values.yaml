@@ -125,9 +125,10 @@ secrets:
     oidcClientSecret: oidc-client-secret
     databaseUrl: database-url
   # Used only when existingSecret is empty: the chart then creates a Secret.
-  # secretKey signs the cookies of the public endpoint (at least 32
-  # characters); if empty, a random one is generated on first install and
-  # kept on upgrades.
+  # secretKey signs the cookies of the public endpoint and encrypts the
+  # stored share links (at least 32 characters); if empty, a random one is
+  # generated on first install and kept on upgrades. If it changes, existing
+  # links keep working but can no longer be shown in the admin interface.
   secretKey: ""
   oidcClientSecret: ""
   # postgres://user:password@host:5432/database (database.type=postgres)

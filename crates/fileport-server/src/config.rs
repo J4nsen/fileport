@@ -45,8 +45,9 @@ pub struct ServerConfig {
     /// Networks of reverse proxies whose `X-Forwarded-For` header is trusted.
     #[serde(default)]
     pub trusted_proxies: Vec<IpNet>,
-    /// Key for signing cookies of the public listener (at least 32 bytes).
-    /// Usually supplied through `FILEPORT_SECRET_KEY`.
+    /// Secret (at least 32 bytes) from which the keys for signing cookies of
+    /// the public listener and for encrypting stored share links are
+    /// derived. Usually supplied through `FILEPORT_SECRET_KEY`.
     #[serde(default)]
     pub secret_key: String,
     #[serde(default)]

@@ -137,11 +137,14 @@ pub struct ShareView {
     created_by_name: String,
     created_at: i64,
     revoked_at: Option<i64>,
+    /// Whether `GET /api/shares/{id}/link` can return the link.
+    link_available: bool,
 }
 
 impl ShareView {
-    fn new(s: Share, now: i64) -> ShareView {
+    fn new(state: &AppState, s: Share, now: i64) -> ShareView {
         ShareView {
+            link_available: stored_token(state, &s).is_some(),
             status: s.status(now),
             has_password: s.password_hash.is_some(),
             id: s.id,
@@ -164,6 +167,12 @@ impl ShareView {
             revoked_at: s.revoked_at,
         }
     }
+}
+
+/// The share's token, if it was stored and can be decrypted with the
+/// current secret key.
+fn stored_token(state: &AppState, share: &Share) -> Option<String> {
+    state.vault.open(&share.id, share.token_sealed.as_deref()?)
 }
 
 fn share_url(state: &AppState, token: &str) -> String {
@@ -223,7 +232,10 @@ pub async fn list_shares(State(state): State<AppState>) -> Result<Json<Vec<Share
     let now = util::now();
     let shares = state.db.list_shares(MAX_SHARES_LISTED).await?;
     Ok(Json(
-        shares.into_iter().map(|s| ShareView::new(s, now)).collect(),
+        shares
+            .into_iter()
+            .map(|s| ShareView::new(&state, s, now))
+            .collect(),
     ))
 }
 
@@ -236,7 +248,7 @@ pub async fn get_share(
         .share_by_id(&id)
         .await?
         .ok_or_else(ApiError::not_found)?;
-    Ok(Json(ShareView::new(share, util::now())))
+    Ok(Json(ShareView::new(&state, share, util::now())))
 }
 
 #[derive(Deserialize)]
@@ -312,8 +324,10 @@ pub async fn create_share(
     )?;
 
     let token = random_token();
+    let id = uuid::Uuid::new_v4().simple().to_string();
     let share = Share {
-        id: uuid::Uuid::new_v4().simple().to_string(),
+        token_sealed: Some(state.vault.seal(&id, &token)),
+        id,
         kind: req.kind,
         mount: mount.name.clone(),
         path: path.as_str().to_owned(),
@@ -349,7 +363,7 @@ pub async fn create_share(
     let url = share_url(&state, &token);
     Ok((
         StatusCode::CREATED,
-        Json(json!({ "share": ShareView::new(share, now), "url": url })),
+        Json(json!({ "share": ShareView::new(&state, share, now), "url": url })),
     )
         .into_response())
 }
@@ -468,7 +482,7 @@ pub async fn update_share(
         .share_by_id(&id)
         .await?
         .ok_or_else(ApiError::not_found)?;
-    Ok(Json(ShareView::new(share, now)))
+    Ok(Json(ShareView::new(&state, share, now)))
 }
 
 pub async fn revoke_share(
@@ -488,7 +502,32 @@ pub async fn revoke_share(
         .share_by_id(&id)
         .await?
         .ok_or_else(ApiError::not_found)?;
-    Ok(Json(ShareView::new(share, now)))
+    Ok(Json(ShareView::new(&state, share, now)))
+}
+
+/// Returns the link of a share. Every retrieval is recorded in the audit log.
+pub async fn share_link(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Extension(user): Extension<AdminUser>,
+    Extension(client): Extension<Client>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let share = state
+        .db
+        .share_by_id(&id)
+        .await?
+        .ok_or_else(ApiError::not_found)?;
+    let token = stored_token(&state, &share).ok_or_else(|| {
+        ApiError::new(
+            StatusCode::CONFLICT,
+            "link_unavailable",
+            "the link of this share is not stored; create a new link",
+        )
+    })?;
+    state
+        .audit(&user.actor(), "share.link_viewed", Some(&id), client.ip, "")
+        .await;
+    Ok(Json(json!({ "url": share_url(&state, &token) })))
 }
 
 /// Issues a new link for a share; the previous link stops working.
@@ -501,7 +540,7 @@ pub async fn rotate_share(
     let token = random_token();
     if !state
         .db
-        .rotate_share_token(&id, &sha256_hex(&token))
+        .rotate_share_token(&id, &sha256_hex(&token), &state.vault.seal(&id, &token))
         .await?
     {
         return Err(ApiError::not_found());
@@ -521,7 +560,7 @@ pub async fn rotate_share(
         .await?
         .ok_or_else(ApiError::not_found)?;
     Ok(Json(json!({
-        "share": ShareView::new(share, util::now()),
+        "share": ShareView::new(&state, share, util::now()),
         "url": share_url(&state, &token),
     })))
 }

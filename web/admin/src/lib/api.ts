@@ -53,6 +53,8 @@ export interface Share {
   created_by_name: string;
   created_at: number;
   revoked_at: number | null;
+  /** Whether the link can be retrieved with `api.shareLink`. */
+  link_available: boolean;
 }
 
 export interface ShareWithUrl {
@@ -146,6 +148,7 @@ export const api = {
   createShare: (share: NewShare) => request<ShareWithUrl>("POST", "/api/shares", share),
   updateShare: (id: string, update: ShareUpdate) =>
     request<Share>("PATCH", `/api/shares/${enc(id)}`, update),
+  shareLink: (id: string) => request<{ url: string }>("GET", `/api/shares/${enc(id)}/link`),
   revokeShare: (id: string) => request<Share>("POST", `/api/shares/${enc(id)}/revoke`),
   rotateShare: (id: string) => request<ShareWithUrl>("POST", `/api/shares/${enc(id)}/rotate`),
   deleteShare: (id: string) => request<void>("DELETE", `/api/shares/${enc(id)}`),

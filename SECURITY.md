@@ -57,8 +57,14 @@ metrics are on a third port that is not routed at all.
 
 ### Share links
 
-- Tokens are 256 random bits. The database stores only their SHA-256 hash: a
-  leaked database or backup does not contain usable links.
+- Tokens are 256 random bits. Requests are authenticated against the
+  token's SHA-256 hash. So that administrators can look a link up again, the
+  database also holds the token encrypted (XChaCha20-Poly1305, bound to its
+  share) under a key derived from the server's secret key. The secret key is
+  not in the database: a leaked database or backup alone does not contain
+  usable links. Together with the secret key it does.
+- Looking up a link requires an administrator session and is written to the
+  audit log.
 - Unknown, expired, revoked and used-up links are indistinguishable (same
   status, same page).
 - Tokens are not written to fileport's logs; the request log records the
@@ -111,8 +117,9 @@ metrics are on a third port that is not routed at all.
   `Sec-Fetch-Site` are checked) and carry a custom header, which browsers do
   not send across origins without permission. The login flow is bound to the
   browser that started it.
-- Every share creation, change, revocation, login, download, upload and
-  failed password attempt is written to the audit log with client address.
+- Every share creation, change, revocation, link lookup, login, download,
+  upload and failed password attempt is written to the audit log with client
+  address.
 
 ### Resource limits
 
@@ -153,8 +160,12 @@ configured proxy network.
 - **Keep the admin hostname off the open internet** where you can, or put a
   second factor in front of it (for example Authelia forward-auth on the
   admin Ingress in addition to the OIDC login).
-- **Protect the signing key and the database.** The key signs password
-  cookies; the database contains password hashes and the audit log.
+- **Protect the secret key and the database, and keep them apart.** The key
+  signs password cookies and encrypts the stored share links; the database
+  contains those encrypted links, password hashes and the audit log. Do not
+  store the key in the same backup as the database. If the key may have
+  leaked together with a database copy, change it and create new links for
+  the affected shares.
 - **Scan uploads yourself** if recipients open them. fileport stores what it
   receives and does not inspect content.
 - Enable the `networkPolicy` of the chart if your cluster enforces network

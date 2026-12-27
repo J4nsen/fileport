@@ -1,6 +1,6 @@
 <script lang="ts">
-  // Shows a freshly created (or renewed) link. This is the only moment the
-  // link is available, so copying it is made as easy as possible.
+  // Shows the link of a share: right after creating or renewing it, or when
+  // it is looked up later. A password is only known right after creation.
   import Icon from "./Icon.svelte";
   import { t } from "./i18n.svelte";
   import { copyText } from "./toast.svelte";
@@ -9,8 +9,18 @@
     url,
     password = "",
     note,
+    info,
     onclose,
-  }: { url: string; password?: string; note?: string; onclose: () => void } = $props();
+  }: {
+    url: string;
+    /** The password just set, if any. It cannot be shown again later. */
+    password?: string;
+    /** Confirmation shown above the link. */
+    note?: string;
+    /** Hint shown below the link. */
+    info?: string;
+    onclose: () => void;
+  } = $props();
 
   let linkInput: HTMLInputElement;
 
@@ -46,9 +56,20 @@
     </label>
   {/if}
 
-  <p class="banner warn"><Icon name="alert" /> {t("share.linkOnce")}</p>
+  {#if password}
+    <p class="banner warn"><Icon name="alert" /> {t("share.passwordOnce")}</p>
+  {:else if info}
+    <p class="muted info">{info}</p>
+  {/if}
 
   <footer class="actions">
     <button class="btn" type="button" onclick={onclose}>{t("app.close")}</button>
   </footer>
 </div>
+
+<style>
+  .info {
+    margin: 0;
+    font-size: 0.875rem;
+  }
+</style>

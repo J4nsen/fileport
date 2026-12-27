@@ -234,6 +234,7 @@ impl TestApp {
             created_by_name: "Tester".into(),
             created_at: now(),
             revoked_at: None,
+            token_sealed: None,
         };
         edit(&mut share);
         let token = random_token();

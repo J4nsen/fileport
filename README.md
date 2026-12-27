@@ -40,9 +40,12 @@ The public listener contains no admin routes at all: the separation is made
 by separate routers, not by path prefixes.
 
 Share links look like `https://share.example.com/s/<token>`. The token is
-256 bits of randomness. Only its hash is stored, which is why a link is shown
-exactly once, when it is created. If it gets lost, create a new link for the
-share ("Create a new link" in the share list); the old one stops working.
+256 bits of randomness. Requests are matched against its hash; in addition
+the token is stored encrypted with the server's secret key, so that the admin
+interface can show a share's link again later ("Show link" in the share
+list, recorded in the audit log). A share can also get a new link at any
+time; the old one then stops working. Passwords are never stored in a
+readable form and are shown only when they are set.
 
 ## Install on Kubernetes
 
@@ -226,8 +229,11 @@ options = { root = "/mnt/inbox", show_hidden = false, follow_symlinks = false }
 ```
 
 Secrets are better passed through the environment: `FILEPORT_SECRET_KEY`
-(signs the cookies of the public listener, at least 32 characters),
-`FILEPORT_OIDC_CLIENT_SECRET` and `FILEPORT_DATABASE_URL`. `FILEPORT_LOG`
+(at least 32 characters; signs the cookies of the public listener and
+encrypts the stored share links), `FILEPORT_OIDC_CLIENT_SECRET` and
+`FILEPORT_DATABASE_URL`. If the secret key changes, existing links keep
+working, but the admin interface can no longer show them until a new link is
+created for the share. `FILEPORT_LOG`
 sets the log filter, for example `info` or `fileport_server=debug`.
 
 ## Behaviour worth knowing

@@ -12,7 +12,7 @@ use metrics_exporter_prometheus::PrometheusHandle;
 use crate::admin::oidc::Oidc;
 use crate::config::Config;
 use crate::db::Db;
-use crate::security::crypto::{PasswordHasherPool, Signer, sha256_hex};
+use crate::security::crypto::{PasswordHasherPool, Signer, TokenVault, sha256_hex};
 use crate::security::limit::{ClientKey, Concurrency, RateLimiter, WindowCounter};
 
 /// The TCP peer address, attached to every request by the server loop.
@@ -34,6 +34,7 @@ pub struct Inner {
     pub mounts: Mounts,
     pub db: Db,
     pub signer: Signer,
+    pub vault: TokenVault,
     pub passwords: PasswordHasherPool,
     pub oidc: Oidc,
     pub requests: RateLimiter<ClientKey>,
@@ -78,6 +79,7 @@ impl AppState {
             .to_owned();
         Ok(AppState(Arc::new(Inner {
             signer: Signer::new(&config.server.secret_key),
+            vault: TokenVault::new(&config.server.secret_key),
             passwords: PasswordHasherPool::new(l.password_hash_concurrency),
             oidc: Oidc::new(&config),
             requests: RateLimiter::new(l.requests_per_second, l.requests_burst),
