@@ -120,6 +120,10 @@ Images are published to `ghcr.io/j4nsen/fileport` (amd64 and arm64): `main`
 for the latest commit, version numbers for releases. The chart defaults to
 the image tag of its own `appVersion`; set `image.tag` to use another one.
 
+Releases also publish the chart itself, with the same version number as the
+image: `helm install fileport oci://ghcr.io/j4nsen/charts/fileport --version
+<version>`.
+
 ### Things to know
 
 - **Gateway API instead of Ingress:** set `public.httpRoute.enabled` /

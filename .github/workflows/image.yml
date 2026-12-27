@@ -9,6 +9,11 @@ name: Container image
 #
 # Each architecture is built on a native runner (no emulation) and pushed
 # by digest; the "merge" job then joins both into one multi-arch tag.
+#
+# On a version tag the Helm chart is published as well, with the tag as
+# chart version and appVersion:
+#
+#   tag v1.2.3        ->  oci://ghcr.io/j4nsen/charts/fileport, version 1.2.3
 
 on:
   push:
@@ -127,3 +132,27 @@ jobs:
           docker buildx imagetools create "${args[@]}"
       - name: Show the result
         run: docker buildx imagetools inspect "$IMAGE:${{ steps.meta.outputs.version }}"
+
+  chart:
+    name: Publish the Helm chart
+    if: startsWith(github.ref, 'refs/tags/v')
+    # After the image, so that the chart never points to a tag that does
+    # not exist yet.
+    needs: merge
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      packages: write
+    env:
+      CHARTS: oci://ghcr.io/j4nsen/charts
+    steps:
+      - uses: actions/checkout@v7
+      - uses: azure/setup-helm@v5
+      - name: Package and push
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          echo "$GITHUB_TOKEN" | helm registry login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          helm package charts/fileport --version "$version" --app-version "$version"
+          helm push "fileport-$version.tgz" "$CHARTS"
