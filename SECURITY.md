@@ -97,6 +97,27 @@ metrics are on a third port that is not routed at all.
   away, so the read load a visitor can cause is bounded by the same limits
   as for downloading the archive.
 
+### WebDAV (optional)
+
+Off unless `[delivery.webdav]` is enabled. It adds read-only access to
+download shares at `/dav/<token>/` on the public listener.
+
+- It goes through the same access checks as the share pages: the link's
+  token, expiry, revocation, password, download limit, the audit log, the
+  per-client rate and concurrency limits. Paths are validated the same way
+  and files are sent with the same headers (`attachment`, `nosniff`), so a
+  browser pointed at a WebDAV address does not render shared content either.
+- Only `OPTIONS`, `PROPFIND`, `GET` and `HEAD` exist. There is no code path
+  that writes, also on writable mounts, and upload shares are not reachable.
+  `PROPFIND` is limited to one level per request.
+- Passwords arrive as HTTP Basic authentication with every request, so use
+  it over HTTPS only. A password found correct is remembered in memory for
+  the lifetime of the web pages' unlock cookie, as a keyed hash bound to the
+  share's current password; wrong passwords count against the same attempt
+  limits as on the share page.
+- The token is part of the address a client stores in its configuration,
+  for example in an rclone remote.
+
 ### Uploads (file drop)
 
 - Only possible on mounts marked writable, and only into the shared folder.
@@ -187,3 +208,7 @@ configured proxy network.
 - Anyone holding a link can pass it on; fileport cannot tell recipients
   apart. The audit log shows addresses, not identities.
 - Download counting is per started download, not per completed one.
+- Through WebDAV a download is counted per client address and share for
+  twelve hours, remembered in memory per replica. Clients behind the same
+  address share one count, and a client is counted again after a restart or
+  on another replica.

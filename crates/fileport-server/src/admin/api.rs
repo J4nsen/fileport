@@ -10,6 +10,7 @@ use serde_json::json;
 
 use super::{AdminUser, ApiError};
 use crate::db::{AuditEntry, Share, ShareKind, ShareSettings, ShareStatus};
+use crate::delivery;
 use crate::security::crypto::{MAX_PASSWORD_LEN, random_token, sha256_hex};
 use crate::state::{AppState, Client};
 use crate::util;
@@ -175,6 +176,8 @@ fn stored_token(state: &AppState, share: &Share) -> Option<String> {
     state.vault.open(&share.id, share.token_sealed.as_deref()?)
 }
 
+/// The link to the share page. The links of all deliveries, this one
+/// included, come from [`delivery::links`].
 fn share_url(state: &AppState, token: &str) -> String {
     format!("{}/s/{token}", state.config.server.public_url)
 }
@@ -361,9 +364,10 @@ pub async fn create_share(
 
     // The only time the link is ever returned: only its hash is stored.
     let url = share_url(&state, &token);
+    let links = delivery::links(&state, &share, &token);
     Ok((
         StatusCode::CREATED,
-        Json(json!({ "share": ShareView::new(&state, share, now), "url": url })),
+        Json(json!({ "share": ShareView::new(&state, share, now), "url": url, "links": links })),
     )
         .into_response())
 }
@@ -527,7 +531,10 @@ pub async fn share_link(
     state
         .audit(&user.actor(), "share.link_viewed", Some(&id), client.ip, "")
         .await;
-    Ok(Json(json!({ "url": share_url(&state, &token) })))
+    Ok(Json(json!({
+        "url": share_url(&state, &token),
+        "links": delivery::links(&state, &share, &token),
+    })))
 }
 
 /// Issues a new link for a share; the previous link stops working.
@@ -560,6 +567,7 @@ pub async fn rotate_share(
         .await?
         .ok_or_else(ApiError::not_found)?;
     Ok(Json(json!({
+        "links": delivery::links(&state, &share, &token),
         "share": ShareView::new(&state, share, util::now()),
         "url": share_url(&state, &token),
     })))

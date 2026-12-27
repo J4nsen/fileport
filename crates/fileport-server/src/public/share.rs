@@ -1,4 +1,4 @@
-//! Resolving share links, the landing pages and password unlocking.
+//! The landing pages of shares and password unlocking.
 
 use std::time::Duration;
 
@@ -6,14 +6,16 @@ use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Redirect, Response};
 use axum::{Extension, Form};
-use fileport_core::{Entry, Mount, VPath};
+use fileport_core::{Entry, VPath};
 use serde::Deserialize;
 
 use super::pages::{Crumb, DirPage, DropPage, FilePage, Row, Stamp, UnlockPage};
 use super::texts::Lang;
 use super::{PublicError, page};
-use crate::db::{Share, ShareKind, ShareStatus};
-use crate::security::crypto::{looks_like_token, sha256_hex};
+use crate::access::{self, AccessError};
+pub use crate::access::{Resolved, resolve};
+use crate::db::ShareKind;
+use crate::delivery::web::share_path;
 use crate::state::{AppState, Client};
 use crate::util::{self, encode_component, encode_path, format_size};
 
@@ -21,113 +23,44 @@ use crate::util::{self, encode_component, encode_path, format_size};
 /// still contains everything.
 const MAX_ROWS: usize = 2000;
 
-/// A share link that passed all checks except the download limit.
-pub struct Resolved {
-    pub share: Share,
-    pub mount: Mount,
-    /// The shared file or folder inside the mount.
-    pub root: VPath,
-    token: String,
-}
-
-/// Looks up the share for a URL token.
-///
-/// Unknown, revoked and expired links, as well as links whose mount no
-/// longer exists, are all reported as the same "not found".
-pub async fn resolve(state: &AppState, token: &str) -> Result<Resolved, PublicError> {
-    if !looks_like_token(token) {
-        return Err(PublicError::NotFound);
-    }
-    let share = state
-        .db
-        .share_by_token_hash(&sha256_hex(token))
-        .await?
-        .ok_or(PublicError::NotFound)?;
-    match share.status(util::now()) {
-        ShareStatus::Revoked | ShareStatus::Expired => return Err(PublicError::NotFound),
-        // Exhausted shares are handled by the callers: resuming a download
-        // that was already counted must remain possible.
-        ShareStatus::Active | ShareStatus::Exhausted => {}
-    }
-    let Some(mount) = state.mounts.get(&share.mount).cloned() else {
-        tracing::warn!(share = %share.id, mount = %share.mount, "share refers to an unknown mount");
-        return Err(PublicError::NotFound);
-    };
-    if share.kind == ShareKind::Drop && !mount.writable {
-        tracing::warn!(share = %share.id, mount = %share.mount, "drop share on a read-only mount");
-        return Err(PublicError::NotFound);
-    }
-    let root = VPath::parse(&share.path).map_err(|_| PublicError::NotFound)?;
-    Ok(Resolved {
-        share,
-        mount,
-        root,
-        token: token.to_owned(),
-    })
-}
-
-impl Resolved {
+/// What the web pages add to a resolved share: their URLs and cookies.
+pub trait WebShare {
     /// URL path of the share's landing page.
-    pub fn base(&self) -> String {
-        format!("/s/{}", self.token)
-    }
-
-    pub fn redirect_to_landing(&self) -> Response {
-        Redirect::to(&self.base()).into_response()
-    }
-
-    fn unlock_cookie_name(&self) -> String {
-        format!("fpu_{}", self.share.id)
-    }
-
+    fn base(&self) -> String;
+    fn redirect_to_landing(&self) -> Response;
     /// Whether the visitor may access the share's content: either it has no
     /// password or the visitor presents a valid unlock cookie. The cookie is
     /// bound to the share and to the current password hash, so changing the
     /// password locks everyone out again.
-    pub fn is_unlocked(&self, state: &AppState, headers: &HeaderMap) -> bool {
+    fn is_unlocked(&self, state: &AppState, headers: &HeaderMap) -> bool;
+}
+
+fn unlock_cookie_name(r: &Resolved) -> String {
+    format!("fpu_{}", r.share.id)
+}
+
+fn expires(r: &Resolved) -> Option<Stamp> {
+    r.share.expires_at.map(Stamp::new)
+}
+
+impl WebShare for Resolved {
+    fn base(&self) -> String {
+        share_path(self.token())
+    }
+
+    fn redirect_to_landing(&self) -> Response {
+        Redirect::to(&self.base()).into_response()
+    }
+
+    fn is_unlocked(&self, state: &AppState, headers: &HeaderMap) -> bool {
         let Some(hash) = &self.share.password_hash else {
             return true;
         };
-        util::cookie(headers, &self.unlock_cookie_name()).is_some_and(|value| {
+        util::cookie(headers, &unlock_cookie_name(self)).is_some_and(|value| {
             state
                 .signer
                 .verify("unlock", &[&self.share.id, hash], value, util::now())
         })
-    }
-
-    /// The name shown to visitors: the label, else the file or folder name.
-    pub fn title(&self) -> String {
-        if !self.share.label.is_empty() {
-            return self.share.label.clone();
-        }
-        self.root
-            .file_name()
-            .map(str::to_owned)
-            .unwrap_or_else(|| self.share.mount.clone())
-    }
-
-    fn expires(&self) -> Option<Stamp> {
-        self.share.expires_at.map(Stamp::new)
-    }
-
-    fn downloads_left(&self) -> Option<i64> {
-        self.share
-            .max_downloads
-            .map(|max| (max - self.share.download_count).max(0))
-    }
-
-    /// Maps a path given relative to the share onto the mount.
-    ///
-    /// For a folder share that is anything below the folder. For a file
-    /// share the only valid path is the file's own name.
-    pub fn target(&self, rel: &VPath) -> Result<VPath, PublicError> {
-        if self.share.is_dir {
-            self.root.join(rel).map_err(|_| PublicError::NotFound)
-        } else if !rel.is_root() && self.root.file_name() == Some(rel.as_str()) {
-            Ok(self.root.clone())
-        } else {
-            Err(PublicError::NotFound)
-        }
     }
 }
 
@@ -187,7 +120,7 @@ pub async fn landing(
                 remaining_space: r.share.drop_max_total_bytes.map(|max| {
                     format_size((max - r.share.upload_bytes).max(0) as u64, t.decimal_point)
                 }),
-                expires: r.expires(),
+                expires: expires(&r),
             };
             Ok(page(StatusCode::OK, &tpl))
         }
@@ -211,7 +144,7 @@ pub async fn landing(
                 name: entry.name,
                 size: format_size(entry.size, t.decimal_point),
                 modified: entry.modified.and_then(util::unix_seconds).map(Stamp::new),
-                expires: r.expires(),
+                expires: expires(&r),
                 downloads_left: r.downloads_left(),
             };
             Ok(page(StatusCode::OK, &tpl))
@@ -302,7 +235,7 @@ fn dir_page<'a>(
         } else {
             String::new()
         },
-        expires: r.expires(),
+        expires: expires(r),
         downloads_left: r.downloads_left(),
         zip_href: if rel.is_root() {
             format!("{base}/zip")
@@ -337,39 +270,21 @@ pub async fn unlock(
         return Ok(r.redirect_to_landing());
     };
 
-    // Guessing is limited per client and, more generously, per share over
-    // all clients, so that a distributed attack is bounded as well.
+    match access::check_password(&state, &r, &client, &form.password, "").await {
+        Ok(()) => {}
+        Err(AccessError::WrongPassword) => {
+            let tpl = UnlockPage {
+                t: Lang::from_headers(&headers).texts(),
+                v: &state.asset_version,
+                action: format!("{}/unlock", r.base()),
+                wrong: true,
+            };
+            return Ok(page(StatusCode::UNAUTHORIZED, &tpl));
+        }
+        Err(e) => return Err(e.into()),
+    }
+
     let limits = &state.config.limits;
-    let client_key = (r.share.id.clone(), client.key);
-    if state.unlock_by_client.count(&client_key) >= limits.unlock_attempts_per_client
-        || state.unlock_by_share.count(&r.share.id) >= limits.unlock_attempts_per_share
-    {
-        metrics::counter!("fileport_unlock_blocked_total").increment(1);
-        return Err(PublicError::RateLimited);
-    }
-
-    if !state.passwords.verify(&form.password, &hash).await {
-        state.unlock_by_client.hit(client_key);
-        state.unlock_by_share.hit(r.share.id.clone());
-        metrics::counter!("fileport_unlock_failed_total").increment(1);
-        state
-            .audit(
-                "visitor",
-                "share.unlock_failed",
-                Some(&r.share.id),
-                client.ip,
-                "",
-            )
-            .await;
-        let tpl = UnlockPage {
-            t: Lang::from_headers(&headers).texts(),
-            v: &state.asset_version,
-            action: format!("{}/unlock", r.base()),
-            wrong: true,
-        };
-        return Ok(page(StatusCode::UNAUTHORIZED, &tpl));
-    }
-
     let lifetime = Duration::from_secs(limits.unlock_cookie_minutes * 60);
     let value = state.signer.sign(
         "unlock",
@@ -377,21 +292,12 @@ pub async fn unlock(
         util::now() + lifetime.as_secs() as i64,
     );
     let cookie = util::set_cookie(
-        &r.unlock_cookie_name(),
+        &unlock_cookie_name(&r),
         &value,
         &r.base(),
         state.public_secure(),
         Some(lifetime),
     );
-    state
-        .audit(
-            "visitor",
-            "share.unlocked",
-            Some(&r.share.id),
-            client.ip,
-            "",
-        )
-        .await;
     let mut res = r.redirect_to_landing();
     res.headers_mut().insert(header::SET_COOKIE, cookie);
     Ok(res)

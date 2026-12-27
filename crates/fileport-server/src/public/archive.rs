@@ -32,7 +32,8 @@ use tokio_util::io::ReaderStream;
 
 use super::PublicError;
 use super::download::{Guarded, STREAM_CHUNK, grant_cookie, has_grant};
-use super::share::resolve;
+use super::share::{WebShare, resolve};
+use crate::access;
 use crate::checksums::ChecksumKey;
 use crate::db::ShareKind;
 use crate::state::{AppState, Client};
@@ -228,23 +229,11 @@ pub async fn archive(
     }
 
     if !resuming {
-        if !state.db.count_download(&r.share.id).await? {
-            return Err(PublicError::NotFound);
-        }
-        metrics::counter!("fileport_downloads_total", "kind" => "archive").increment(1);
         let mut detail = format!("zip:{rel} ({} entries, {total} bytes)", entries.len());
         if start > 0 {
             detail.push_str(&format!(", from byte {start}"));
         }
-        state
-            .audit(
-                "visitor",
-                "share.download",
-                Some(&r.share.id),
-                client.ip,
-                &detail,
-            )
-            .await;
+        access::count_download(&state, &r, &client, "archive", &detail).await?;
         res.headers_mut()
             .insert(header::SET_COOKIE, grant_cookie(&state, &r));
     }

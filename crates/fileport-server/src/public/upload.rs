@@ -15,7 +15,7 @@ use futures_util::StreamExt;
 use tokio::io::AsyncWriteExt;
 
 use super::PublicError;
-use super::share::{Resolved, resolve};
+use super::share::{Resolved, WebShare, resolve};
 use crate::db::{Share, ShareKind};
 use crate::state::{AppState, Client};
 use crate::util::encode_component;

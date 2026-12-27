@@ -53,9 +53,11 @@ tempfile = "3.27.0"
 zip = { version = "9.7.3", default-features = false }
 
 [features]
-default = ["provider-local"]
+default = ["provider-local", "delivery-webdav"]
 # One feature per compiled-in storage provider.
 provider-local = ["dep:fileport-provider-local"]
+# One feature per compiled-in delivery besides the web pages.
+delivery-webdav = []
 
 [[bin]]
 name = "fileport"

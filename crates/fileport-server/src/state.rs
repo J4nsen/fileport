@@ -9,10 +9,12 @@ use anyhow::Result;
 use fileport_core::{Mounts, Registry};
 use metrics_exporter_prometheus::PrometheusHandle;
 
+use crate::access::Sessions;
 use crate::admin::oidc::Oidc;
 use crate::checksums::ChecksumCache;
 use crate::config::Config;
 use crate::db::Db;
+use crate::delivery::{self, Delivery};
 use crate::security::crypto::{PasswordHasherPool, Signer, TokenVault, sha256_hex};
 use crate::security::limit::{ClientKey, Concurrency, RateLimiter, WindowCounter};
 
@@ -46,6 +48,10 @@ pub struct Inner {
     pub uploads: Arc<Concurrency<ClientKey>>,
     /// Checksums of files recently put into archives, for resumed downloads.
     pub checksums: ChecksumCache,
+    /// The ways shares are delivered, see [`crate::delivery`].
+    pub deliveries: Vec<Arc<dyn Delivery>>,
+    /// Visitors remembered for protocols without cookies.
+    pub sessions: Sessions,
     pub metrics: Option<PrometheusHandle>,
     /// Cache-busting version of the embedded static assets.
     pub asset_version: String,
@@ -92,6 +98,8 @@ impl AppState {
             archives: Concurrency::new(l.archives_per_client, l.archives_total),
             uploads: Concurrency::new(l.uploads_per_client, l.uploads_total),
             checksums: ChecksumCache::default(),
+            deliveries: delivery::build(&config.delivery)?,
+            sessions: Sessions::default(),
             metrics,
             asset_version,
             mounts,
@@ -141,6 +149,7 @@ impl AppState {
         self.requests.prune();
         self.unlock_by_client.prune();
         self.unlock_by_share.prune();
+        self.sessions.prune();
         let now = crate::util::now();
         let idle_cutoff = now - (self.config.oidc.session_idle_minutes * 60) as i64;
         if let Err(e) = self.db.delete_stale_sessions(now, idle_cutoff).await {

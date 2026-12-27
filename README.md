@@ -21,8 +21,12 @@ delete your files, and it does not need to own your storage.
 - **Two separate endpoints.** Share links and the admin interface are served
   on different ports and hostnames. The admin side requires an OpenID Connect
   login (Authelia, Keycloak, Dex, ...).
-- **Storage providers** are pluggable in the code base. One is included: the
-  local file system.
+- **WebDAV (optional, read-only).** A share can also be used as a network
+  folder with the same link, for example to mirror a large folder with
+  `rclone sync`.
+- **Two plugin interfaces** in the code base: storage providers (where
+  shared files come from; included: the local file system) and deliveries
+  (how they reach the recipient; included: web pages and WebDAV).
 - **SQLite or PostgreSQL**, selected by the database URL.
 - Audit log, Prometheus metrics, German and English interface, light and
   dark theme.
@@ -33,7 +37,7 @@ One binary, three listeners:
 
 | Listener | Port | Serves | Expose to |
 |---|---|---|---|
-| public | 8080 | share pages, downloads, ZIP, uploads | the internet |
+| public | 8080 | share pages, downloads, ZIP, uploads, WebDAV if enabled | the internet |
 | admin | 8081 | OIDC login, admin API, admin UI | administrators (optionally behind a forward-auth proxy) |
 | ops | 9090 | `/healthz`, `/readyz`, `/metrics` | the cluster only |
 
@@ -47,6 +51,17 @@ interface can show a share's link again later ("Show link" in the share
 list, recorded in the audit log). A share can also get a new link at any
 time; the old one then stops working. Passwords are never stored in a
 readable form and are shown only when they are set.
+
+Between a link and the files there are three layers:
+
+```
+deliveries    web pages (/s/<token>)   WebDAV (/dav/<token>/)   ...
+access        resolve the link, password, expiry, download limit, audit log
+providers     local file system   ...
+```
+
+Deliveries and providers are plugins. What a link gives access to is decided
+in one place, so a share behaves the same whichever way it is used.
 
 ## Install on Kubernetes
 
@@ -217,6 +232,9 @@ unlock_attempts_per_share = 300
 unlock_window_seconds = 600
 audit_retention_days = 365            # 0 = keep forever
 
+[delivery.webdav]                     # see "WebDAV" below
+enabled = false
+
 [[mounts]]
 name = "media"
 kind = "local"
@@ -236,6 +254,43 @@ encrypts the stored share links), `FILEPORT_OIDC_CLIENT_SECRET` and
 working, but the admin interface can no longer show them until a new link is
 created for the share. `FILEPORT_LOG`
 sets the log filter, for example `info` or `fileport_server=debug`.
+
+## WebDAV
+
+With `[delivery.webdav] enabled = true` (Helm: `config.delivery.webdav.enabled`)
+every download share is also a read-only WebDAV folder on the public host:
+
+```
+https://share.example.com/s/<token>       the share page
+https://share.example.com/dav/<token>/    the same share as WebDAV
+```
+
+The admin interface shows both addresses for a share. Mirroring a folder
+with [rclone](https://rclone.org), which only fetches what is new or changed
+on later runs:
+
+```sh
+rclone sync :webdav: ./target --webdav-url https://share.example.com/dav/<token>/
+
+# a share with a password: any user name, the share's password
+rclone sync :webdav: ./target --webdav-url https://share.example.com/dav/<token>/ \
+  --webdav-user x --webdav-pass "$(rclone obscure 'the password')"
+```
+
+- Reading only: `OPTIONS`, `PROPFIND` (depth 0 and 1), `GET` with ranges
+  and `HEAD`. Nothing can be changed, and upload shares are not reachable
+  this way.
+- Expiry, revocation and the password apply as on the share page. For the
+  **download limit**, everything one client address fetches from a share
+  within twelve hours counts as one download; listing folders does not
+  count. This is remembered per replica, so after a restart the client is
+  counted once more.
+- The per-client request rate limit applies (`requests_per_second`,
+  `requests_burst`). rclone slows down on its own when it is hit; for
+  folders with very many small files raise the limit or lower rclone's
+  `--checkers` and `--transfers`.
+- Tested with rclone. File managers of desktop systems speak the same
+  protocol but have not been tested.
 
 ## Behaviour worth knowing
 
@@ -298,6 +353,9 @@ crates/fileport-core            paths, the StorageProvider trait, registry
 crates/fileport-provider-local  local file system provider
 crates/fileport-zip             streaming ZIP64 writer (store only)
 crates/fileport-server          the binary: public, admin and ops listeners
+  src/access.rs                 what a link gives access to (all deliveries)
+  src/delivery/                 the Delivery trait, web pages, WebDAV
+  src/public/                   the public listener and the web pages' handlers
 web/admin                       admin UI (Svelte)
 charts/fileport                 Helm chart
 ```
@@ -311,3 +369,21 @@ Providers are compiled in. Implement `StorageProvider` (`stat`, `list`,
 feature. A mount selects it with `kind = "<your kind>"`; its `options` table
 is passed to the factory. Providers only ever receive validated relative
 paths (`VPath`), never raw request input.
+
+### Adding a delivery
+
+A delivery is a protocol through which a share reaches its recipient.
+Implement `Delivery` and `DeliveryFactory` from
+`crates/fileport-server/src/delivery/mod.rs` and list the factory in
+`factories()` behind a Cargo feature. A delivery contributes routes to the
+public HTTP listener (`public_routes`), runs a listener of its own for
+another protocol (`run`), or both, and says under which address a share is
+reachable (`link`, shown in the admin interface). It is switched on with
+`[delivery.<kind>] enabled = true`; further keys of that section are its
+options.
+
+A delivery must not decide on its own who gets what. It resolves links,
+checks passwords and counts downloads through `access.rs` (`resolve`,
+`check_password`, `count_download` or `session_download`) and reads files
+through the share's storage provider, so that every way to use a link obeys
+the same rules. `delivery/webdav.rs` is a complete example.

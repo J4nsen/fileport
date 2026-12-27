@@ -1,15 +1,20 @@
-//! The public listener: share pages, downloads, archives and uploads.
+//! The public listener: everything visitors of a share can reach.
+//!
+//! Its routes come from the [deliveries](crate::delivery) that are switched
+//! on. This module adds what they have in common (rate limit, client
+//! address, security headers, error pages) and holds the handlers of the
+//! web pages: share pages, downloads, archives and uploads.
 //!
 //! Nothing here requires or accepts admin credentials, and no admin
 //! functionality is reachable through this router.
 
-mod archive;
+pub(crate) mod archive;
 pub mod assets;
-mod download;
+pub(crate) mod download;
 mod pages;
-mod share;
+pub(crate) mod share;
 pub mod texts;
-mod upload;
+pub(crate) mod upload;
 
 use askama::Template;
 use axum::Router;
@@ -17,26 +22,21 @@ use axum::extract::{DefaultBodyLimit, Request, State};
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::{Html, IntoResponse, Response};
-use axum::routing::{get, post, put};
+use axum::routing::get;
 use fileport_core::StorageError;
 
+use crate::access::AccessError;
 use crate::state::{AppState, Client};
 use crate::util::format_size;
 use crate::web;
 use texts::Lang;
 
 pub fn router(state: AppState) -> Router {
-    Router::new()
-        .route("/s/{token}", get(share::landing))
-        .route("/s/{token}/unlock", post(share::unlock))
-        .route("/s/{token}/dl/{*path}", get(download::file))
-        .route("/s/{token}/zip", get(archive::archive))
-        .route("/s/{token}/upload/{name}", put(upload::put))
-        .route(
-            "/s/{token}/upload",
-            post(upload::form).layer(DefaultBodyLimit::disable()),
-        )
-        .route("/assets/{file}", get(assets::serve))
+    let mut router = Router::new().route("/assets/{file}", get(assets::serve));
+    for delivery in &state.deliveries {
+        router = router.merge(delivery.public_routes());
+    }
+    router
         .fallback(|| async { PublicError::NotFound })
         // Small default for the few handlers that buffer a body (the unlock
         // form); uploads are streamed and enforce their own limits.
@@ -122,6 +122,18 @@ impl IntoResponse for PublicError {
         // Picked up by `error_pages`, which knows the visitor's language.
         res.extensions_mut().insert(self);
         res
+    }
+}
+
+impl From<AccessError> for PublicError {
+    fn from(e: AccessError) -> Self {
+        match e {
+            AccessError::NotFound => PublicError::NotFound,
+            AccessError::RateLimited => PublicError::RateLimited,
+            // Handlers that ask for a password answer this themselves.
+            AccessError::WrongPassword => PublicError::BadRequest,
+            AccessError::Internal => PublicError::Internal,
+        }
     }
 }
 

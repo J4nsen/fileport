@@ -80,6 +80,17 @@
           "type": "object",
           "additionalProperties": false,
           "patternProperties": { "^[a-z_]+$": { "type": "integer", "minimum": 0 } }
+        },
+        "delivery": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "webdav": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": { "enabled": { "type": "boolean" } }
+            }
+          }
         }
       }
     },

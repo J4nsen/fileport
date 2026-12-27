@@ -141,8 +141,19 @@ impl TestApp {
         Self::with_limits("").await
     }
 
+    /// With the WebDAV delivery switched on.
+    pub async fn with_webdav() -> TestApp {
+        Self::with_config("", "[delivery.webdav]\nenabled = true").await
+    }
+
     /// `limits` is the body of the `[limits]` table.
     pub async fn with_limits(limits: &str) -> TestApp {
+        Self::with_config(limits, "").await
+    }
+
+    /// `limits` is the body of the `[limits]` table, `extra` further
+    /// sections of the configuration.
+    pub async fn with_config(limits: &str, extra: &str) -> TestApp {
         let dir = TempDir::new().unwrap();
         let root = dir.path().join("files");
         fs::create_dir_all(root.join("docs/deep")).unwrap();
@@ -186,6 +197,7 @@ impl TestApp {
             kind = "local"
             writable = true
             options = {{ root = "{inbox}" }}
+            {extra}
             "#,
             root = root.display(),
             inbox = dir.path().join("inbox").display(),

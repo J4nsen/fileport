@@ -39,3 +39,7 @@ networkPolicy:
       - namespaceSelector:
           matchLabels:
             kubernetes.io/metadata.name: gateway-system
+config:
+  delivery:
+    webdav:
+      enabled: true

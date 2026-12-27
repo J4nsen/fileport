@@ -179,7 +179,7 @@
 
 {#if result}
   <Modal title={t("share.created")} onclose={() => (result = null)}>
-    <ShareResult url={result.created.url} password={result.password} info={t("share.linkLater")} onclose={() => (result = null)} />
+    <ShareResult url={result.created.url} links={result.created.links} password={result.password} info={t("share.linkLater")} onclose={() => (result = null)} />
   </Modal>
 {/if}
 

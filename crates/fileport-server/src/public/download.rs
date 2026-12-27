@@ -3,7 +3,6 @@
 use std::io;
 use std::pin::Pin;
 use std::task::{Context, Poll};
-use std::time::Duration;
 
 use axum::Extension;
 use axum::body::Body;
@@ -11,24 +10,23 @@ use axum::extract::{Path, State};
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use bytes::Bytes;
-use fileport_core::VPath;
+use fileport_core::{Entry, FileReader, VPath};
 use futures_util::Stream;
 use tokio::io::AsyncReadExt;
 use tokio_util::io::ReaderStream;
 
 use super::PublicError;
-use super::share::{Resolved, resolve};
+use super::share::{Resolved, WebShare, resolve};
+use crate::access::{self, RESUME_WINDOW};
 use crate::db::ShareKind;
 use crate::state::{AppState, Client};
 use crate::util::{self, ByteRange, attachment, parse_range};
 
 pub(super) const STREAM_CHUNK: usize = 64 * 1024;
-/// How long a counted download may be resumed without counting again.
-const GRANT_LIFETIME: Duration = Duration::from_secs(12 * 3600);
 
 /// A response body stream that keeps resources alive while it is being
 /// sent, counts the bytes, and can turn a premature end into an error.
-pub(super) struct Guarded<S, G> {
+pub(crate) struct Guarded<S, G> {
     pub inner: S,
     /// Dropped when the stream ends or, if the visitor goes away before
     /// that, together with the body.
@@ -92,42 +90,41 @@ pub(super) fn grant_cookie(state: &AppState, r: &Resolved) -> HeaderValue {
     let value = state.signer.sign(
         "grant",
         &[&r.share.id],
-        util::now() + GRANT_LIFETIME.as_secs() as i64,
+        util::now() + RESUME_WINDOW.as_secs() as i64,
     );
     util::set_cookie(
         &grant_cookie_name(r),
         &value,
         &r.base(),
         state.public_secure(),
-        Some(GRANT_LIFETIME),
+        Some(RESUME_WINDOW),
     )
 }
 
-pub async fn file(
-    State(state): State<AppState>,
-    Path((token, path)): Path<(String, String)>,
-    method: Method,
-    headers: HeaderMap,
-    Extension(client): Extension<Client>,
-) -> Result<Response, PublicError> {
-    let r = resolve(&state, &token).await?;
-    if r.share.kind != ShareKind::Download {
-        return Err(PublicError::NotFound);
-    }
-    if !r.is_unlocked(&state, &headers) {
-        return Ok(r.redirect_to_landing());
-    }
-    let rel = VPath::parse(&path).map_err(|_| PublicError::NotFound)?;
-    let abs = r.target(&rel)?;
-    let provider = &r.mount.provider;
-    let entry = provider.stat(&abs).await?;
-    if !entry.is_file() {
-        return Err(PublicError::NotFound);
-    }
-    let size = entry.size;
+/// Status and headers of the response for (a range of) a file.
+pub(crate) struct FileHead {
+    res: Response,
+    /// The bytes `start..start + len` of the file are sent.
+    pub start: u64,
+    len: u64,
+}
+
+/// Identifies a version of a file by its size and modification time.
+pub(crate) fn file_etag(entry: &Entry) -> String {
     let mtime = entry.modified.and_then(util::unix_seconds);
-    let etag = format!("W/\"{size:x}-{:x}\"", mtime.unwrap_or(0));
-    let last_modified = mtime.map(util::http_date);
+    format!("W/\"{:x}-{:x}\"", entry.size, mtime.unwrap_or(0))
+}
+
+/// Works out what to send for a request for the file `entry`, honouring
+/// `Range` and `If-Range`. `Err` is the finished answer to a range that
+/// lies outside the file.
+pub(crate) fn file_head(entry: &Entry, headers: &HeaderMap) -> Result<FileHead, Box<Response>> {
+    let size = entry.size;
+    let etag = file_etag(entry);
+    let last_modified = entry
+        .modified
+        .and_then(util::unix_seconds)
+        .map(util::http_date);
 
     let mut range = headers
         .get(header::RANGE)
@@ -143,24 +140,15 @@ pub async fn file(
     let (start, len, partial) = match range {
         ByteRange::Full => (0, size, false),
         ByteRange::Partial { start, end } => (start, end - start + 1, true),
-        ByteRange::Unsatisfiable => (0, 0, false),
+        ByteRange::Unsatisfiable => {
+            let mut res = StatusCode::RANGE_NOT_SATISFIABLE.into_response();
+            res.headers_mut().insert(
+                header::CONTENT_RANGE,
+                HeaderValue::from_str(&format!("bytes */{size}")).expect("ASCII"),
+            );
+            return Err(Box::new(res));
+        }
     };
-
-    // A request counts as a new download unless it continues one that was
-    // already counted for this visitor.
-    let resuming = start > 0 && has_grant(&state, &r, &headers);
-    if r.share.downloads_exhausted() && !resuming {
-        return Err(PublicError::NotFound);
-    }
-
-    if range == ByteRange::Unsatisfiable {
-        let mut res = StatusCode::RANGE_NOT_SATISFIABLE.into_response();
-        res.headers_mut().insert(
-            header::CONTENT_RANGE,
-            HeaderValue::from_str(&format!("bytes */{size}")).expect("ASCII"),
-        );
-        return Ok(res);
-    }
 
     let mut res = Response::new(Body::empty());
     *res.status_mut() = if partial {
@@ -191,8 +179,72 @@ pub async fn file(
                 .expect("ASCII"),
         );
     }
+    Ok(FileHead { res, start, len })
+}
+
+impl FileHead {
+    /// The response without a body, as for `HEAD`.
+    pub fn into_head(self) -> Response {
+        self.res
+    }
+
+    pub fn headers_mut(&mut self) -> &mut HeaderMap {
+        self.res.headers_mut()
+    }
+
+    /// The response with the file's content. `reader` must be positioned at
+    /// [`FileHead::start`]; `guard` is kept until everything was sent.
+    pub fn into_response<G>(mut self, reader: FileReader, guard: G, kind: &'static str) -> Response
+    where
+        G: Send + Unpin + 'static,
+    {
+        let stream = ReaderStream::with_capacity(reader.reader.take(self.len), STREAM_CHUNK);
+        *self.res.body_mut() = Body::from_stream(Guarded {
+            inner: stream,
+            guard: Some(guard),
+            remaining: None,
+            kind,
+        });
+        self.res
+    }
+}
+
+pub async fn file(
+    State(state): State<AppState>,
+    Path((token, path)): Path<(String, String)>,
+    method: Method,
+    headers: HeaderMap,
+    Extension(client): Extension<Client>,
+) -> Result<Response, PublicError> {
+    let r = resolve(&state, &token).await?;
+    if r.share.kind != ShareKind::Download {
+        return Err(PublicError::NotFound);
+    }
+    if !r.is_unlocked(&state, &headers) {
+        return Ok(r.redirect_to_landing());
+    }
+    let rel = VPath::parse(&path).map_err(|_| PublicError::NotFound)?;
+    let abs = r.target(&rel)?;
+    let provider = &r.mount.provider;
+    let entry = provider.stat(&abs).await?;
+    if !entry.is_file() {
+        return Err(PublicError::NotFound);
+    }
+    let head = file_head(&entry, &headers);
+
+    // A request counts as a new download unless it continues one that was
+    // already counted for this visitor.
+    let start = head.as_ref().map_or(0, |head| head.start);
+    let resuming = start > 0 && has_grant(&state, &r, &headers);
+    if r.share.downloads_exhausted() && !resuming {
+        return Err(PublicError::NotFound);
+    }
+    let mut head = match head {
+        Ok(head) => head,
+        Err(unsatisfiable) => return Ok(*unsatisfiable),
+    };
     if method == Method::HEAD {
-        return Ok(res);
+        return Ok(head.into_head());
     }
 
     let slot = state
@@ -201,29 +253,9 @@ pub async fn file(
         .ok_or(PublicError::Busy)?;
     let reader = provider.open_read(&abs, start).await?;
     if !resuming {
-        if !state.db.count_download(&r.share.id).await? {
-            return Err(PublicError::NotFound);
-        }
-        metrics::counter!("fileport_downloads_total", "kind" => "file").increment(1);
-        state
-            .audit(
-                "visitor",
-                "share.download",
-                Some(&r.share.id),
-                client.ip,
-                rel.as_str(),
-            )
-            .await;
-        res.headers_mut()
+        access::count_download(&state, &r, &client, "file", rel.as_str()).await?;
+        head.headers_mut()
             .insert(header::SET_COOKIE, grant_cookie(&state, &r));
     }
-
-    let stream = ReaderStream::with_capacity(reader.reader.take(len), STREAM_CHUNK);
-    *res.body_mut() = Body::from_stream(Guarded {
-        inner: stream,
-        guard: Some(slot),
-        remaining: None,
-        kind: "file",
-    });
-    Ok(res)
+    Ok(head.into_response(reader, slot, "file"))
 }

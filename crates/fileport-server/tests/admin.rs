@@ -372,6 +372,88 @@ async fn share_lifecycle() {
     }
 }
 
+/// The admin interface gets one link per delivery that serves the share.
+#[cfg(feature = "delivery-webdav")]
+#[tokio::test]
+async fn links_of_all_deliveries_are_returned() {
+    let create = |app: &TestApp, session: &str, body: serde_json::Value| {
+        let (router, session) = (app.admin.clone(), session.to_owned());
+        async move {
+            req(Method::POST, "/api/shares")
+                .cookie(&session)
+                .json(body)
+                .send(&router)
+                .await
+                .json()
+        }
+    };
+    let download = json!({"kind": "download", "mount": "files", "path": "docs"});
+
+    // Only the web pages by default.
+    let app = TestApp::new().await;
+    let session = app.login().await;
+    let created = create(&app, &session, download.clone()).await;
+    assert_eq!(
+        created["links"],
+        json!([{"kind": "web", "url": created["url"]}])
+    );
+
+    let app = TestApp::with_webdav().await;
+    let session = app.login().await;
+    let created = create(&app, &session, download).await;
+    let url = created["url"].as_str().unwrap();
+    let token = url.rsplit('/').next().unwrap();
+    let webdav = format!("{PUBLIC_URL}/dav/{token}/");
+    let expected = json!([
+        {"kind": "web", "url": url},
+        {"kind": "webdav", "url": webdav},
+    ]);
+    assert_eq!(created["links"], expected);
+    let id = created["share"]["id"].as_str().unwrap();
+    let later = get(&format!("/api/shares/{id}/link"))
+        .cookie(&session)
+        .send(&app.admin)
+        .await
+        .json();
+    assert_eq!(later["links"], expected);
+    // The address works as given.
+    let path = webdav.strip_prefix(PUBLIC_URL).unwrap();
+    let list = req(Method::from_bytes(b"PROPFIND").unwrap(), path)
+        .header("depth", "1")
+        .send(&app.public)
+        .await;
+    assert_eq!(list.status, StatusCode::MULTI_STATUS);
+
+    let rotated = req(Method::POST, &format!("/api/shares/{id}/rotate"))
+        .cookie(&session)
+        .json(json!({}))
+        .send(&app.admin)
+        .await
+        .json();
+    let new_url = rotated["url"].as_str().unwrap();
+    assert_ne!(new_url, url);
+    let new_token = new_url.rsplit('/').next().unwrap();
+    assert_eq!(
+        rotated["links"][1]["url"],
+        format!("{PUBLIC_URL}/dav/{new_token}/")
+    );
+    // The old address is dead.
+    let list = req(Method::from_bytes(b"PROPFIND").unwrap(), path)
+        .header("depth", "1")
+        .send(&app.public)
+        .await;
+    assert_eq!(list.status, StatusCode::NOT_FOUND);
+
+    // Upload shares cannot be reached through WebDAV.
+    let drop = create(
+        &app,
+        &session,
+        json!({"kind": "drop", "mount": "inbox", "path": "team"}),
+    )
+    .await;
+    assert_eq!(drop["links"], json!([{"kind": "web", "url": drop["url"]}]));
+}
+
 #[tokio::test]
 async fn share_links_can_be_retrieved_later() {
     let app = TestApp::new().await;

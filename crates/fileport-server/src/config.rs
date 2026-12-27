@@ -1,5 +1,6 @@
 //! Configuration: a TOML file plus a few environment variables for secrets.
 
+use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::path::Path;
 
@@ -24,6 +25,10 @@ pub struct Config {
     pub limits: Limits,
     #[serde(default)]
     pub mounts: Vec<MountConfig>,
+    /// One section per delivery, for example `[delivery.webdav]`, each with
+    /// `enabled` and the delivery's own options. See [`crate::delivery`].
+    #[serde(default)]
+    pub delivery: BTreeMap<String, toml::Table>,
 }
 
 #[derive(Debug, Clone, Deserialize)]

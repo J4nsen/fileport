@@ -57,9 +57,22 @@ export interface Share {
   link_available: boolean;
 }
 
-export interface ShareWithUrl {
-  share: Share;
+/** A link to a share through one of the server's deliveries. */
+export interface AccessLink {
+  /** `web` for the share page, otherwise e.g. `webdav`. */
+  kind: string;
   url: string;
+}
+
+export interface ShareLinks {
+  /** The link to the share page. */
+  url: string;
+  /** The links of all deliveries that serve the share, `url` included. */
+  links: AccessLink[];
+}
+
+export interface ShareWithUrl extends ShareLinks {
+  share: Share;
 }
 
 export interface NewShare {
@@ -148,7 +161,7 @@ export const api = {
   createShare: (share: NewShare) => request<ShareWithUrl>("POST", "/api/shares", share),
   updateShare: (id: string, update: ShareUpdate) =>
     request<Share>("PATCH", `/api/shares/${enc(id)}`, update),
-  shareLink: (id: string) => request<{ url: string }>("GET", `/api/shares/${enc(id)}/link`),
+  shareLink: (id: string) => request<ShareLinks>("GET", `/api/shares/${enc(id)}/link`),
   revokeShare: (id: string) => request<Share>("POST", `/api/shares/${enc(id)}/revoke`),
   rotateShare: (id: string) => request<ShareWithUrl>("POST", `/api/shares/${enc(id)}/rotate`),
   deleteShare: (id: string) => request<void>("DELETE", `/api/shares/${enc(id)}`),

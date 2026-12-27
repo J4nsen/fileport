@@ -2,18 +2,25 @@
 //!
 //! The server runs three independent listeners:
 //!
-//! * **public** – share pages, downloads, archives, uploads ([`public`])
+//! * **public** – what visitors of a share reach ([`public`])
 //! * **admin** – OIDC login, API and web interface ([`admin`])
 //! * **ops** – health probes and metrics ([`ops`])
 //!
 //! They share state but not routes, so the admin functionality can be
 //! exposed separately (or not at all) and wrapped in additional
 //! authentication at the ingress.
+//!
+//! Two kinds of plugins are compiled in: storage providers, where shared
+//! files come from (`fileport_core::StorageProvider`), and deliveries, how
+//! they get to the visitor ([`delivery`]). Between them sits [`access`],
+//! which decides what a link gives access to.
 
+pub mod access;
 pub mod admin;
 pub mod checksums;
 pub mod config;
 pub mod db;
+pub mod delivery;
 pub mod ops;
 pub mod public;
 pub mod security;
@@ -51,6 +58,9 @@ pub async fn run(
     for mount in state.mounts.iter() {
         tracing::info!(name = %mount.name, kind = %mount.kind, writable = mount.writable, "mount");
     }
+    for delivery in &state.deliveries {
+        tracing::info!(kind = delivery.kind(), "delivery");
+    }
     if state.mounts.is_empty() {
         tracing::warn!("no mounts configured, nothing can be shared");
     }
@@ -77,6 +87,17 @@ pub async fn run(
         })
     };
 
+    // What deliveries run besides the public HTTP listener.
+    let deliveries = futures_util::future::try_join_all(state.deliveries.iter().map(|delivery| {
+        let (delivery, state, shutdown) = (delivery.clone(), state.clone(), shutdown.clone());
+        async move {
+            delivery
+                .run(state, shutdown)
+                .await
+                .with_context(|| format!("delivery {} failed", delivery.kind()))
+        }
+    }));
+
     let result = tokio::try_join!(
         web::serve(
             public,
@@ -91,6 +112,7 @@ pub async fn run(
             shutdown.clone()
         ),
         web::serve(ops, ops::router(state.clone()), 256, shutdown.clone()),
+        deliveries,
     );
     shutdown.cancel();
     let _ = housekeeping.await;
