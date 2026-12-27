@@ -3,6 +3,7 @@
 //! Nothing here requires or accepts admin credentials, and no admin
 //! functionality is reachable through this router.
 
+mod archive;
 pub mod assets;
 mod download;
 mod pages;
@@ -20,6 +21,7 @@ use axum::routing::{get, post, put};
 use fileport_core::StorageError;
 
 use crate::state::{AppState, Client};
+use crate::util::format_size;
 use crate::web;
 use texts::Lang;
 
@@ -28,7 +30,7 @@ pub fn router(state: AppState) -> Router {
         .route("/s/{token}", get(share::landing))
         .route("/s/{token}/unlock", post(share::unlock))
         .route("/s/{token}/dl/{*path}", get(download::file))
-        .route("/s/{token}/zip", get(download::archive))
+        .route("/s/{token}/zip", get(archive::archive))
         .route("/s/{token}/upload/{name}", put(upload::put))
         .route(
             "/s/{token}/upload",
@@ -63,7 +65,10 @@ pub enum PublicError {
     TooLarge,
     Quota,
     BadName,
+    /// The folder exceeds the size limit for one archive.
     ArchiveTooLarge,
+    /// The folder has too many entries for one archive.
+    ArchiveTooManyFiles,
     LengthRequired,
     BadRequest,
     Internal,
@@ -75,8 +80,11 @@ impl PublicError {
             PublicError::NotFound => StatusCode::NOT_FOUND,
             PublicError::RateLimited => StatusCode::TOO_MANY_REQUESTS,
             PublicError::Busy => StatusCode::SERVICE_UNAVAILABLE,
-            PublicError::TooLarge | PublicError::Quota | PublicError::ArchiveTooLarge => {
-                StatusCode::PAYLOAD_TOO_LARGE
+            PublicError::TooLarge | PublicError::Quota => StatusCode::PAYLOAD_TOO_LARGE,
+            // Not 413: that is about the size of the request, and here the
+            // request is fine. The server understands it and refuses.
+            PublicError::ArchiveTooLarge | PublicError::ArchiveTooManyFiles => {
+                StatusCode::FORBIDDEN
             }
             PublicError::LengthRequired => StatusCode::LENGTH_REQUIRED,
             PublicError::BadName | PublicError::BadRequest => StatusCode::BAD_REQUEST,
@@ -94,6 +102,7 @@ impl PublicError {
             PublicError::Quota => "quota",
             PublicError::BadName => "bad_name",
             PublicError::ArchiveTooLarge => "archive_too_large",
+            PublicError::ArchiveTooManyFiles => "archive_too_many_files",
             PublicError::LengthRequired => "length_required",
             PublicError::BadRequest => "bad_request",
             PublicError::Internal => "internal",
@@ -133,7 +142,7 @@ impl From<StorageError> for PublicError {
             | StorageError::ReadOnly
             | StorageError::Unsupported
             | StorageError::InvalidPath(_) => PublicError::NotFound,
-            StorageError::LimitExceeded(_) => PublicError::ArchiveTooLarge,
+            StorageError::LimitExceeded(_) => PublicError::BadRequest,
             StorageError::Io(e) => {
                 tracing::error!(error = %e, "storage error");
                 PublicError::Internal
@@ -161,16 +170,23 @@ async fn error_pages(State(state): State<AppState>, req: Request, next: Next) ->
         return res;
     };
     let t = lang.texts();
+    let limits = &state.config.limits;
     let (title, message) = match error {
         PublicError::NotFound => (t.err_not_found_title, t.err_not_found),
         PublicError::RateLimited => (t.err_rate_title, t.err_rate),
         PublicError::Busy => (t.err_busy_title, t.err_busy),
         PublicError::TooLarge | PublicError::Quota => (t.err_too_large_title, t.err_too_large),
-        PublicError::ArchiveTooLarge => (t.err_archive_title, t.err_archive),
+        PublicError::ArchiveTooLarge => (t.err_archive_title, t.err_archive_size),
+        PublicError::ArchiveTooManyFiles => (t.err_archive_title, t.err_archive_entries),
         PublicError::BadName | PublicError::BadRequest | PublicError::LengthRequired => {
             (t.err_bad_request_title, t.err_bad_request)
         }
         PublicError::Internal => (t.err_internal_title, t.err_internal),
+    };
+    let limit = match error {
+        PublicError::ArchiveTooLarge => format_size(limits.archive_max_bytes, t.decimal_point),
+        PublicError::ArchiveTooManyFiles => limits.archive_max_entries.to_string(),
+        _ => String::new(),
     };
     let mut html = page(
         res.status(),
@@ -178,7 +194,7 @@ async fn error_pages(State(state): State<AppState>, req: Request, next: Next) ->
             t,
             v: &state.asset_version,
             title,
-            message,
+            message: &message.replace("{limit}", &limit),
         },
     );
     for name in [

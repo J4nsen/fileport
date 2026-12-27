@@ -291,8 +291,10 @@ async fn oversized_folders_cannot_be_archived() {
     let app = TestApp::with_limits("archive_max_entries = 3").await;
     let (token, id) = app.dir_share("docs").await;
     let res = get(&format!("/s/{token}/zip")).send(&app.public).await;
-    assert_eq!(res.status, StatusCode::PAYLOAD_TOO_LARGE);
-    assert!(res.text().contains("too large"));
+    // Not 413: nothing is wrong with the size of the request.
+    assert_eq!(res.status, StatusCode::FORBIDDEN);
+    assert_eq!(res.header("x-fileport-error"), "archive_too_many_files");
+    assert!(res.text().contains("more than 3 entries"), "{}", res.text());
     assert_eq!(
         app.state
             .db
@@ -312,14 +314,230 @@ async fn oversized_folders_cannot_be_archived() {
         StatusCode::OK
     );
 
-    let app = TestApp::with_limits("archive_max_bytes = 1000").await;
+    let app = TestApp::with_limits("archive_max_bytes = 2048").await;
     let (token, _) = app.dir_share("docs").await;
-    assert_eq!(
-        get(&format!("/s/{token}/zip"))
+    let res = get(&format!("/s/{token}/zip")).send(&app.public).await;
+    assert_eq!(res.status, StatusCode::FORBIDDEN);
+    assert_eq!(res.header("x-fileport-error"), "archive_too_large");
+    assert!(res.text().contains("larger than 2.0 KB"), "{}", res.text());
+    let german = get(&format!("/s/{token}/zip"))
+        .header("accept-language", "de")
+        .send(&app.public)
+        .await;
+    assert!(
+        german.text().contains("größer als 2,0 KB"),
+        "{}",
+        german.text()
+    );
+}
+
+/// The archive of the `docs` folder and the headers it was sent with.
+async fn docs_archive(app: &TestApp, token: &str) -> (Vec<u8>, String) {
+    let res = get(&format!("/s/{token}/zip")).send(&app.public).await;
+    assert_eq!(res.status, StatusCode::OK);
+    assert_eq!(res.header("accept-ranges"), "bytes");
+    let etag = res.header("etag").to_owned();
+    assert!(etag.starts_with('"') && etag.len() > 10, "{etag}");
+    (res.bytes().to_vec(), etag)
+}
+
+#[tokio::test]
+async fn archives_can_be_resumed() {
+    let app = TestApp::new().await;
+    let (token, _) = app.dir_share("docs").await;
+    let url = format!("/s/{token}/zip");
+    let (full, etag) = docs_archive(&app, &token).await;
+    let total = full.len();
+    assert!(total > 100_000);
+
+    // Anywhere: in headers, in file data, in the directory at the end.
+    let starts = (1..total)
+        .step_by(7_919)
+        .chain([29, 30, 100, total - 200, total - 22, total - 1]);
+    for start in starts {
+        let res = get(&url)
+            .header("range", &format!("bytes={start}-"))
             .send(&app.public)
+            .await;
+        assert_eq!(res.status, StatusCode::PARTIAL_CONTENT, "{start}");
+        assert_eq!(
+            res.header("content-range"),
+            format!("bytes {start}-{}/{total}", total - 1)
+        );
+        assert_eq!(res.header("content-length"), (total - start).to_string());
+        assert_eq!(res.header("etag"), etag);
+        assert!(res.bytes() == &full[start..], "resumed at {start}");
+    }
+
+    // A piece from the middle and the last bytes.
+    for (range, expected) in [
+        ("bytes=0-0", &full[..1]),
+        ("bytes=10-109", &full[10..110]),
+        ("bytes=50000-50999", &full[50_000..51_000]),
+        ("bytes=-1000", &full[total - 1000..]),
+    ] {
+        let res = get(&url).header("range", range).send(&app.public).await;
+        assert_eq!(res.status, StatusCode::PARTIAL_CONTENT, "{range}");
+        assert_eq!(res.header("content-length"), expected.len().to_string());
+        assert!(res.bytes() == expected, "{range}");
+    }
+
+    // Beyond the end.
+    let res = get(&url)
+        .header("range", &format!("bytes={total}-"))
+        .send(&app.public)
+        .await;
+    assert_eq!(res.status, StatusCode::RANGE_NOT_SATISFIABLE);
+    assert_eq!(res.header("content-range"), format!("bytes */{total}"));
+
+    // `If-Range` protects against continuing with a different archive.
+    let res = get(&url)
+        .header("range", "bytes=1000-")
+        .header("if-range", &etag)
+        .send(&app.public)
+        .await;
+    assert_eq!(res.status, StatusCode::PARTIAL_CONTENT);
+    fs::write(app.path("files/docs/a.txt"), "alpha, changed").unwrap();
+    let res = get(&url)
+        .header("range", "bytes=1000-")
+        .header("if-range", &etag)
+        .send(&app.public)
+        .await;
+    assert_eq!(res.status, StatusCode::OK);
+    assert_ne!(res.header("etag"), etag);
+    assert_eq!(res.header("content-range"), "");
+    let mut archive = zip::ZipArchive::new(Cursor::new(res.bytes())).unwrap();
+    let mut content = String::new();
+    archive
+        .by_name("docs/a.txt")
+        .unwrap()
+        .read_to_string(&mut content)
+        .unwrap();
+    assert_eq!(content, "alpha, changed");
+
+    let head = req(Method::HEAD, &url).send(&app.public).await;
+    assert_eq!(head.header("accept-ranges"), "bytes");
+}
+
+/// Resuming on a replica that has not produced the archive before: the
+/// checksums of the files that are not sent again have to be computed.
+#[tokio::test]
+async fn archives_can_be_resumed_without_cached_checksums() {
+    for range in [
+        "bytes=40-",
+        "bytes=150-",
+        "bytes=60000-",
+        "bytes=-250",
+        "bytes=-30",
+        "bytes=-1",
+        "bytes=60000-60999",
+    ] {
+        let app = TestApp::new().await;
+        fs::write(app.path("files/docs/zz.bin"), vec![9u8; 3_000_000]).unwrap();
+        let (token, _) = app.dir_share("docs").await;
+        let part = get(&format!("/s/{token}/zip"))
+            .header("range", range)
+            .send(&app.public)
+            .await;
+        assert_eq!(part.status, StatusCode::PARTIAL_CONTENT, "{range}");
+        let (full, _) = docs_archive(&app, &token).await;
+
+        let content_range = part.header("content-range");
+        let (start, end) = content_range
+            .strip_prefix("bytes ")
+            .and_then(|v| v.split_once('/'))
+            .and_then(|(span, _)| span.split_once('-'))
+            .map(|(a, b)| (a.parse::<usize>().unwrap(), b.parse::<usize>().unwrap()))
+            .unwrap_or_else(|| panic!("{range}: {content_range}"));
+        assert!(part.bytes() == &full[start..=end], "{range}");
+        zip::ZipArchive::new(Cursor::new(&full)).unwrap();
+    }
+}
+
+#[tokio::test]
+async fn resuming_an_archive_is_not_counted_again() {
+    let app = TestApp::new().await;
+    let (token, id) = app
+        .share(ShareKind::Download, "files", "docs", true, |s| {
+            s.max_downloads = Some(1)
+        })
+        .await;
+    let url = format!("/s/{token}/zip");
+    let count = || async {
+        app.state
+            .db
+            .share_by_id(&id)
             .await
-            .status,
-        StatusCode::PAYLOAD_TOO_LARGE
+            .unwrap()
+            .unwrap()
+            .download_count
+    };
+
+    let first = get(&url).send(&app.public).await;
+    assert_eq!(first.status, StatusCode::OK);
+    let full = first.bytes().to_vec();
+    let grant = first.cookies();
+    assert!(grant.starts_with("fpg_"));
+    assert_eq!(count().await, 1);
+
+    // Used up: nobody else gets anything, not even a part ...
+    for range in [None, Some("bytes=5000-")] {
+        let mut request = get(&url);
+        if let Some(range) = range {
+            request = request.header("range", range);
+        }
+        assert_eq!(
+            request.send(&app.public).await.status,
+            StatusCode::NOT_FOUND
+        );
+    }
+    // ... but the visitor who was counted can continue,
+    let resumed = get(&url)
+        .header("range", "bytes=5000-")
+        .cookie(&grant)
+        .send(&app.public)
+        .await;
+    assert_eq!(resumed.status, StatusCode::PARTIAL_CONTENT);
+    assert!(resumed.bytes() == &full[5000..]);
+    assert!(resumed.cookies().is_empty());
+    // though not start over.
+    for range in [None, Some("bytes=0-")] {
+        let mut request = get(&url).cookie(&grant);
+        if let Some(range) = range {
+            request = request.header("range", range);
+        }
+        assert_eq!(
+            request.send(&app.public).await.status,
+            StatusCode::NOT_FOUND
+        );
+    }
+    assert_eq!(count().await, 1);
+
+    // Without a limit, a part requested by someone unknown counts as a
+    // download of its own.
+    let (token, id) = app.dir_share("docs").await;
+    let url = format!("/s/{token}/zip");
+    let part = get(&url)
+        .header("range", "bytes=5000-")
+        .send(&app.public)
+        .await;
+    assert_eq!(part.status, StatusCode::PARTIAL_CONTENT);
+    let grant = part.cookies();
+    let again = get(&url)
+        .header("range", "bytes=6000-")
+        .cookie(&grant)
+        .send(&app.public)
+        .await;
+    assert_eq!(again.status, StatusCode::PARTIAL_CONTENT);
+    assert_eq!(
+        app.state
+            .db
+            .share_by_id(&id)
+            .await
+            .unwrap()
+            .unwrap()
+            .download_count,
+        1
     );
 }
 

@@ -101,5 +101,5 @@ pub struct ErrorPage<'a> {
     pub t: &'static Texts,
     pub v: &'a str,
     pub title: &'static str,
-    pub message: &'static str,
+    pub message: &'a str,
 }

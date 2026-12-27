@@ -11,6 +11,7 @@
 //! authentication at the ingress.
 
 pub mod admin;
+pub mod checksums;
 pub mod config;
 pub mod db;
 pub mod ops;

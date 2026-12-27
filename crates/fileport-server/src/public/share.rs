@@ -195,10 +195,7 @@ pub async fn landing(
             let rel = VPath::parse(query.p.as_deref().unwrap_or(""))
                 .map_err(|_| PublicError::NotFound)?;
             let abs = r.target(&rel)?;
-            let entries = r.mount.provider.list(&abs).await.map_err(|e| match e {
-                fileport_core::StorageError::LimitExceeded(_) => PublicError::BadRequest,
-                other => other.into(),
-            })?;
+            let entries = r.mount.provider.list(&abs).await?;
             Ok(page(StatusCode::OK, &dir_page(&r, &rel, entries, t, v)))
         }
         ShareKind::Download => {

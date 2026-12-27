@@ -1,23 +1,19 @@
-//! File downloads (with resume) and on-the-fly folder archives.
+//! File downloads (with resume). Folder archives are in [`super::archive`].
 
 use std::io;
 use std::pin::Pin;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
 use axum::Extension;
 use axum::body::Body;
-use axum::extract::{Path, Query, State};
+use axum::extract::{Path, State};
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use bytes::Bytes;
-use fileport_core::{StorageProvider, VPath, WalkEntry, WalkLimits, walk};
-use fileport_zip::{Member, ZipWriter, archive_size};
+use fileport_core::VPath;
 use futures_util::Stream;
-use serde::Deserialize;
-use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
+use tokio::io::AsyncReadExt;
 use tokio_util::io::ReaderStream;
 
 use super::PublicError;
@@ -26,22 +22,22 @@ use crate::db::ShareKind;
 use crate::state::{AppState, Client};
 use crate::util::{self, ByteRange, attachment, parse_range};
 
-const STREAM_CHUNK: usize = 64 * 1024;
-/// Buffer between the archive writer task and the HTTP response.
-const ARCHIVE_PIPE: usize = 256 * 1024;
+pub(super) const STREAM_CHUNK: usize = 64 * 1024;
 /// How long a counted download may be resumed without counting again.
 const GRANT_LIFETIME: Duration = Duration::from_secs(12 * 3600);
-const MAX_ARCHIVE_DEPTH: usize = 64;
 
 /// A response body stream that keeps resources alive while it is being
 /// sent, counts the bytes, and can turn a premature end into an error.
-struct Guarded<S, G> {
-    inner: S,
-    _guard: G,
-    /// If set, the stream ending while this is still false is an error: the
-    /// producer failed and the client must not mistake the data for complete.
-    completed: Option<Arc<AtomicBool>>,
-    kind: &'static str,
+pub(super) struct Guarded<S, G> {
+    pub inner: S,
+    /// Dropped when the stream ends or, if the visitor goes away before
+    /// that, together with the body.
+    pub guard: Option<G>,
+    /// If set, the number of bytes the stream still has to yield. Ending
+    /// before that is an error: the producer failed and the client must not
+    /// mistake the data for complete.
+    pub remaining: Option<u64>,
+    pub kind: &'static str,
 }
 
 impl<S, G> Stream for Guarded<S, G>
@@ -58,15 +54,19 @@ where
         };
         match &item {
             Some(Ok(chunk)) => {
-                metrics::counter!("fileport_sent_bytes_total", "kind" => self.kind)
-                    .increment(chunk.len() as u64);
+                let len = chunk.len() as u64;
+                metrics::counter!("fileport_sent_bytes_total", "kind" => self.kind).increment(len);
+                if let Some(remaining) = &mut self.remaining {
+                    *remaining = remaining.saturating_sub(len);
+                }
             }
             Some(Err(_)) => {}
             None => {
-                if let Some(completed) = self.completed.take()
-                    && !completed.load(Ordering::Acquire)
-                {
-                    return Poll::Ready(Some(Err(io::Error::other("archive aborted"))));
+                // Not only when the body is dropped: on a connection that is
+                // kept open, that can be much later.
+                self.guard = None;
+                if self.remaining.take().is_some_and(|missing| missing > 0) {
+                    return Poll::Ready(Some(Err(io::Error::other("stream ended early"))));
                 }
             }
         }
@@ -80,7 +80,7 @@ fn grant_cookie_name(r: &Resolved) -> String {
 
 /// Whether this visitor already started a download that was counted, which
 /// entitles them to resume it.
-fn has_grant(state: &AppState, r: &Resolved, headers: &HeaderMap) -> bool {
+pub(super) fn has_grant(state: &AppState, r: &Resolved, headers: &HeaderMap) -> bool {
     util::cookie(headers, &grant_cookie_name(r)).is_some_and(|value| {
         state
             .signer
@@ -88,7 +88,7 @@ fn has_grant(state: &AppState, r: &Resolved, headers: &HeaderMap) -> bool {
     })
 }
 
-fn grant_cookie(state: &AppState, r: &Resolved) -> HeaderValue {
+pub(super) fn grant_cookie(state: &AppState, r: &Resolved) -> HeaderValue {
     let value = state.signer.sign(
         "grant",
         &[&r.share.id],
@@ -221,207 +221,9 @@ pub async fn file(
     let stream = ReaderStream::with_capacity(reader.reader.take(len), STREAM_CHUNK);
     *res.body_mut() = Body::from_stream(Guarded {
         inner: stream,
-        _guard: slot,
-        completed: None,
+        guard: Some(slot),
+        remaining: None,
         kind: "file",
     });
     Ok(res)
-}
-
-#[derive(Deserialize)]
-pub struct ArchiveQuery {
-    /// Sub-folder to archive; the whole share if absent.
-    #[serde(default)]
-    p: Option<String>,
-}
-
-/// Makes a string usable as the top-level folder of an archive.
-fn archive_root_name(candidate: &str) -> String {
-    let cleaned: String = candidate
-        .chars()
-        .map(|c| {
-            if c.is_control() || matches!(c, '/' | '\\') {
-                '_'
-            } else {
-                c
-            }
-        })
-        .collect();
-    let cleaned = cleaned.trim().trim_matches('.').to_owned();
-    if cleaned.is_empty() {
-        "download".to_owned()
-    } else {
-        cleaned
-    }
-}
-
-pub async fn archive(
-    State(state): State<AppState>,
-    Path(token): Path<String>,
-    Query(query): Query<ArchiveQuery>,
-    method: Method,
-    headers: HeaderMap,
-    Extension(client): Extension<Client>,
-) -> Result<Response, PublicError> {
-    let r = resolve(&state, &token).await?;
-    if r.share.kind != ShareKind::Download || !r.share.is_dir {
-        return Err(PublicError::NotFound);
-    }
-    if !r.is_unlocked(&state, &headers) {
-        return Ok(r.redirect_to_landing());
-    }
-    if r.share.downloads_exhausted() {
-        return Err(PublicError::NotFound);
-    }
-    let rel = VPath::parse(query.p.as_deref().unwrap_or("")).map_err(|_| PublicError::NotFound)?;
-    let abs = r.target(&rel)?;
-    let top = archive_root_name(&match rel.file_name() {
-        Some(name) => name.to_owned(),
-        None => r.title(),
-    });
-
-    let mut res = Response::new(Body::empty());
-    let h = res.headers_mut();
-    h.insert(
-        header::CONTENT_TYPE,
-        HeaderValue::from_static("application/zip"),
-    );
-    h.insert(
-        header::CONTENT_DISPOSITION,
-        attachment(&format!("{top}.zip")),
-    );
-    if method == Method::HEAD {
-        return Ok(res);
-    }
-
-    // Taken before walking the tree: the walk is the expensive part.
-    let slot = state
-        .archives
-        .try_acquire(client.key)
-        .ok_or(PublicError::Busy)?;
-    let limits = &state.config.limits;
-    let provider = r.mount.provider.clone();
-    let entries = walk(
-        provider.as_ref(),
-        &abs,
-        WalkLimits {
-            max_entries: limits.archive_max_entries,
-            max_total_bytes: limits.archive_max_bytes,
-            max_depth: MAX_ARCHIVE_DEPTH,
-        },
-    )
-    .await?;
-
-    // Backslashes are legal in Unix file names but act as separators for
-    // many ZIP readers, so they are replaced inside the archive.
-    let names: Vec<String> = entries
-        .iter()
-        .map(|e| format!("{top}/{}", e.path.as_str().replace('\\', "_")))
-        .collect();
-    let total = archive_size(
-        std::iter::once(Member {
-            name: &top,
-            is_dir: true,
-            size: 0,
-        })
-        .chain(entries.iter().zip(&names).map(|(e, name)| Member {
-            name,
-            is_dir: e.entry.is_dir(),
-            size: e.entry.size,
-        })),
-    )
-    .map_err(|e| {
-        tracing::warn!(error = %e, "cannot lay out archive");
-        PublicError::ArchiveTooLarge
-    })?;
-
-    if !state.db.count_download(&r.share.id).await? {
-        return Err(PublicError::NotFound);
-    }
-    metrics::counter!("fileport_downloads_total", "kind" => "archive").increment(1);
-    let detail = format!("zip:{rel} ({} entries, {total} bytes)", entries.len());
-    state
-        .audit(
-            "visitor",
-            "share.download",
-            Some(&r.share.id),
-            client.ip,
-            &detail,
-        )
-        .await;
-
-    let (writer, reader) = tokio::io::duplex(ARCHIVE_PIPE);
-    let completed = Arc::new(AtomicBool::new(false));
-    let done = completed.clone();
-    let share_id = r.share.id.clone();
-    tokio::spawn(async move {
-        // Holds the concurrency slot for as long as the archive is produced.
-        let _slot = slot;
-        match write_archive(provider, abs, top, entries, names, writer, &done).await {
-            Ok(()) => {}
-            // The visitor cancelled the download.
-            Err(e) if is_disconnect(&e) => {}
-            Err(e) => tracing::warn!(share = %share_id, error = %e, "archive aborted"),
-        }
-    });
-
-    res.headers_mut()
-        .insert(header::CONTENT_LENGTH, HeaderValue::from(total));
-    *res.body_mut() = Body::from_stream(Guarded {
-        inner: ReaderStream::with_capacity(reader, STREAM_CHUNK),
-        _guard: (),
-        completed: Some(completed),
-        kind: "archive",
-    });
-    Ok(res)
-}
-
-fn is_disconnect(e: &anyhow::Error) -> bool {
-    e.chain().any(|cause| {
-        cause
-            .downcast_ref::<io::Error>()
-            .is_some_and(|io| io.kind() == io::ErrorKind::BrokenPipe)
-    })
-}
-
-/// Streams the archive into `out`. On any error the pipe is simply dropped
-/// without setting `done`, which makes the response fail instead of ending
-/// as if it were complete.
-async fn write_archive(
-    provider: Arc<dyn StorageProvider>,
-    base: VPath,
-    top: String,
-    entries: Vec<WalkEntry>,
-    names: Vec<String>,
-    out: DuplexStream,
-    done: &AtomicBool,
-) -> anyhow::Result<()> {
-    let mut zip = ZipWriter::new(out);
-    zip.add_dir(&top, None).await?;
-    for (e, name) in entries.iter().zip(&names) {
-        if e.entry.is_dir() {
-            zip.add_dir(name, e.entry.modified).await?;
-        } else {
-            let source = provider.open_read(&base.join(&e.path)?, 0).await?;
-            zip.add_file(name, e.entry.size, e.entry.modified, source.reader)
-                .await?;
-        }
-    }
-    let mut out = zip.finish().await?;
-    done.store(true, Ordering::Release);
-    out.shutdown().await?;
-    Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn archive_root_names() {
-        assert_eq!(archive_root_name("Urlaub 2026"), "Urlaub 2026");
-        assert_eq!(archive_root_name("a/b\\c"), "a_b_c");
-        assert_eq!(archive_root_name(" .. "), "download");
-        assert_eq!(archive_root_name(""), "download");
-    }
 }

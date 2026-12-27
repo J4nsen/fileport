@@ -11,6 +11,11 @@
 //!   the archive follows from the member names and sizes alone, see
 //!   [`archive_size`]. That allows sending a `Content-Length` up front.
 //!
+//! * **Resumable.** The archive is a pure function of the member list and the
+//!   file contents, so any tail of it can be produced again without
+//!   producing the bytes before it, see [`ZipWriter::resume`]. That is what
+//!   makes HTTP range requests on a generated archive possible.
+//!
 //! ZIP64 structures are emitted only where needed (members ≥ 4 GiB, offsets
 //! ≥ 4 GiB, more than 65534 members) to stay compatible with old readers for
 //! ordinary archives. A member that needs ZIP64 for any reason uses it
@@ -18,6 +23,7 @@
 //! record: Info-ZIP `unzip` derives the descriptor width from the central
 //! record and rejects archives where the two disagree.
 
+use std::future::Future;
 use std::io;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -55,8 +61,37 @@ pub enum ZipError {
         expected: u64,
         actual: u64,
     },
+    #[error("member {0:?} was skipped but its checksum was never supplied")]
+    MissingCrc(String),
+    #[error("member {0:?} is not entirely before the resume position")]
+    NotSkippable(String),
     #[error(transparent)]
     Io(#[from] io::Error),
+}
+
+/// What a resumed archive needs from the next file, see
+/// [`ZipWriter::plan_file`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Resume {
+    /// The member lies entirely before the resume position. Only its CRC-32
+    /// is needed (for the central directory): [`ZipWriter::skip_file`].
+    Skip,
+    /// The member's data is needed from this offset on. `0` means the whole
+    /// file ([`ZipWriter::add_file`]); anything else
+    /// [`ZipWriter::add_file_tail`] or [`ZipWriter::add_file_tail_hashed`].
+    /// The offset equals the file size if only the trailing data descriptor
+    /// is still needed.
+    From(u64),
+}
+
+/// Where things are in an archive, see [`archive_layout`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ArchiveLayout {
+    /// Total size of the archive in bytes.
+    pub size: u64,
+    /// Offset of the central directory, which follows the last member.
+    /// Producing anything from here on requires the CRC-32 of every file.
+    pub central_directory: u64,
 }
 
 /// Description of one archive member, used for size calculation.
@@ -100,9 +135,11 @@ const ZIP64_EXTRA_CENTRAL: u64 = 4 + 24;
 
 /// Tracks the layout of the archive. Used identically by the size
 /// calculation and by the writer, so the two cannot disagree.
-#[derive(Default)]
+#[derive(Default, Clone)]
 struct Layout {
     offset: u64,
+    /// Where the data of the member added last starts.
+    data_offset: u64,
     central_size: u64,
     entries: u64,
 }
@@ -126,6 +163,7 @@ impl Layout {
         } else {
             4 + 4 + 4 + 4
         };
+        self.data_offset = header_offset + local;
         self.offset += local + size + descriptor;
 
         let mut central = 46 + name_len as u64 + EXTRA_TIME_CENTRAL;
@@ -154,19 +192,32 @@ impl Layout {
 /// Computes the exact size in bytes of the archive [`ZipWriter`] produces
 /// for the given members (in the given order).
 pub fn archive_size<'a>(members: impl IntoIterator<Item = Member<'a>>) -> Result<u64, ZipError> {
+    archive_layout(members).map(|layout| layout.size)
+}
+
+/// Computes the layout of the archive [`ZipWriter`] produces for the given
+/// members (in the given order).
+pub fn archive_layout<'a>(
+    members: impl IntoIterator<Item = Member<'a>>,
+) -> Result<ArchiveLayout, ZipError> {
     let mut layout = Layout::default();
     for m in members {
         let name_len = validate_name(m.name, m.is_dir)?;
         layout.add(name_len, m.is_dir, m.size);
     }
-    Ok(layout.total())
+    Ok(ArchiveLayout {
+        size: layout.total(),
+        central_directory: layout.offset,
+    })
 }
 
 struct CentralRecord {
     name: Vec<u8>,
     is_dir: bool,
     zip64: bool,
-    crc: u32,
+    /// `None` until known: after the data was copied, or when supplied for a
+    /// skipped member.
+    crc: Option<u32>,
     size: u64,
     offset: u64,
     dos_time: u16,
@@ -175,34 +226,102 @@ struct CentralRecord {
 }
 
 /// Writes a ZIP archive to `W` member by member.
+///
+/// # Resuming
+///
+/// [`ZipWriter::resume`] creates a writer that emits the archive from a byte
+/// position on. Members are added in the same order and with the same
+/// names, sizes and times as for the complete archive, but files that lie
+/// before the position are not read: [`ZipWriter::plan_file`] tells for each
+/// file whether to call [`skip_file`](ZipWriter::skip_file),
+/// [`add_file_tail`](ZipWriter::add_file_tail) or
+/// [`add_file`](ZipWriter::add_file). The output is byte for byte the tail
+/// of the complete archive.
 pub struct ZipWriter<W> {
     out: W,
     layout: Layout,
+    /// Position in the complete archive, including bytes that were skipped.
     written: u64,
+    /// Bytes before this position are not emitted.
+    skip: u64,
     central: Vec<CentralRecord>,
     buf: Vec<u8>,
 }
 
 impl<W: AsyncWrite + Unpin> ZipWriter<W> {
     pub fn new(out: W) -> Self {
+        Self::resume(out, 0)
+    }
+
+    /// A writer that emits only the part of the archive from byte `start`
+    /// on. See the type documentation.
+    pub fn resume(out: W, start: u64) -> Self {
         ZipWriter {
             out,
             layout: Layout::default(),
             written: 0,
+            skip: start,
             central: Vec::new(),
             buf: vec![0; COPY_BUFFER],
         }
     }
 
-    /// Number of bytes written so far.
+    /// Position in the complete archive reached so far, including the part
+    /// before the resume position that was not emitted.
     pub fn bytes_written(&self) -> u64 {
         self.written
     }
 
+    /// Emits the part of `bytes` that lies at or after the resume position.
     async fn put(&mut self, bytes: &[u8]) -> io::Result<()> {
-        self.out.write_all(bytes).await?;
+        let position = self.written;
         self.written += bytes.len() as u64;
-        Ok(())
+        if self.written <= self.skip {
+            return Ok(());
+        }
+        // Less than `bytes.len()`, so it fits.
+        let from = self.skip.saturating_sub(position) as usize;
+        self.out.write_all(&bytes[from..]).await
+    }
+
+    /// Tells what a resumed archive needs from the file added next.
+    pub fn plan_file(&self, name: &str, size: u64) -> Result<Resume, ZipError> {
+        let name_len = validate_name(name, false)?;
+        let mut layout = self.layout.clone();
+        layout.add(name_len, false, size);
+        Ok(if layout.offset <= self.skip {
+            Resume::Skip
+        } else {
+            Resume::From(self.skip.saturating_sub(layout.data_offset).min(size))
+        })
+    }
+
+    /// Accounts for a file that lies entirely before the resume position
+    /// without reading it, and returns its member index for
+    /// [`set_crc`](ZipWriter::set_crc). The CRC-32 of every skipped file
+    /// must be known before [`finish`](ZipWriter::finish).
+    pub fn skip_file(
+        &mut self,
+        name: &str,
+        size: u64,
+        modified: Option<SystemTime>,
+        crc: Option<u32>,
+    ) -> Result<usize, ZipError> {
+        if self.plan_file(name, size)? != Resume::Skip {
+            return Err(ZipError::NotSkippable(name.to_owned()));
+        }
+        let (_, record) = self.member(name, false, size, modified)?;
+        self.written = self.layout.offset;
+        self.central.push(CentralRecord { crc, ..record });
+        Ok(self.central.len() - 1)
+    }
+
+    /// Supplies the CRC-32 of a member added with
+    /// [`skip_file`](ZipWriter::skip_file).
+    pub fn set_crc(&mut self, member: usize, crc: u32) {
+        if let Some(record) = self.central.get_mut(member) {
+            record.crc = Some(crc);
+        }
     }
 
     /// Adds an (empty) directory entry.
@@ -215,7 +334,8 @@ impl<W: AsyncWrite + Unpin> ZipWriter<W> {
         Ok(())
     }
 
-    /// Adds a file of exactly `size` bytes read from `reader`.
+    /// Adds a file of exactly `size` bytes read from `reader` and returns
+    /// its CRC-32.
     ///
     /// If the reader yields more, the surplus is ignored; if it yields less,
     /// [`ZipError::SourceTruncated`] is returned and the archive must be
@@ -225,12 +345,79 @@ impl<W: AsyncWrite + Unpin> ZipWriter<W> {
         name: &str,
         size: u64,
         modified: Option<SystemTime>,
-        mut reader: R,
-    ) -> Result<(), ZipError> {
+        reader: R,
+    ) -> Result<u32, ZipError> {
         let zip64 = self.start_member(name, false, size, modified).await?;
-
         let mut hasher = crc32fast::Hasher::new();
-        let mut remaining = size;
+        self.copy(name, size, 0, reader, Some(&mut hasher)).await?;
+        let crc = hasher.finalize();
+        self.end_file(zip64, size, crc).await?;
+        Ok(crc)
+    }
+
+    /// Adds the remainder of a file that the resume position falls into,
+    /// given the CRC-32 of the whole file.
+    ///
+    /// `reader` must yield the file's data from `offset` (as given by
+    /// [`plan_file`](ZipWriter::plan_file)) on.
+    pub async fn add_file_tail<R: AsyncRead + Unpin>(
+        &mut self,
+        name: &str,
+        size: u64,
+        modified: Option<SystemTime>,
+        offset: u64,
+        reader: R,
+        crc: u32,
+    ) -> Result<(), ZipError> {
+        let offset = offset.min(size);
+        let zip64 = self.start_member(name, false, size, modified).await?;
+        self.written += offset;
+        self.copy(name, size, offset, reader, None).await?;
+        self.end_file(zip64, size, crc).await
+    }
+
+    /// Like [`add_file_tail`](ZipWriter::add_file_tail) for a file whose
+    /// CRC-32 is not known, and returns it.
+    ///
+    /// `prefix_crc` resolves to the CRC-32 of the first `offset` bytes of
+    /// the file, the part that is not read here. It is awaited only after
+    /// the remainder was copied, so it can be computed concurrently.
+    pub async fn add_file_tail_hashed<R, F>(
+        &mut self,
+        name: &str,
+        size: u64,
+        modified: Option<SystemTime>,
+        offset: u64,
+        reader: R,
+        prefix_crc: F,
+    ) -> Result<u32, ZipError>
+    where
+        R: AsyncRead + Unpin,
+        F: Future<Output = io::Result<u32>>,
+    {
+        let offset = offset.min(size);
+        let zip64 = self.start_member(name, false, size, modified).await?;
+        self.written += offset;
+        let mut tail = crc32fast::Hasher::new();
+        self.copy(name, size, offset, reader, Some(&mut tail))
+            .await?;
+        let mut whole = crc32fast::Hasher::new_with_initial_len(prefix_crc.await?, offset);
+        whole.combine(&tail);
+        let crc = whole.finalize();
+        self.end_file(zip64, size, crc).await?;
+        Ok(crc)
+    }
+
+    /// Copies the bytes `offset..size` of a member from `reader`.
+    async fn copy<R: AsyncRead + Unpin>(
+        &mut self,
+        name: &str,
+        size: u64,
+        offset: u64,
+        mut reader: R,
+        mut hasher: Option<&mut crc32fast::Hasher>,
+    ) -> Result<(), ZipError> {
+        let mut remaining = size - offset;
         let mut buf = std::mem::take(&mut self.buf);
         let result = async {
             while remaining > 0 {
@@ -245,7 +432,9 @@ impl<W: AsyncWrite + Unpin> ZipWriter<W> {
                         actual: size - remaining,
                     });
                 }
-                hasher.update(&buf[..n]);
+                if let Some(hasher) = hasher.as_deref_mut() {
+                    hasher.update(&buf[..n]);
+                }
                 self.put(&buf[..n]).await?;
                 remaining -= n as u64;
             }
@@ -253,9 +442,11 @@ impl<W: AsyncWrite + Unpin> ZipWriter<W> {
         }
         .await;
         self.buf = buf;
-        result?;
+        result
+    }
 
-        let crc = hasher.finalize();
+    /// Writes the data descriptor that follows a file's data.
+    async fn end_file(&mut self, zip64: bool, size: u64, crc: u32) -> Result<(), ZipError> {
         let mut d = Vec::with_capacity(24);
         put_u32(&mut d, SIG_DESCRIPTOR);
         put_u32(&mut d, crc);
@@ -268,12 +459,14 @@ impl<W: AsyncWrite + Unpin> ZipWriter<W> {
         }
         self.put(&d).await?;
         if let Some(record) = self.central.last_mut() {
-            record.crc = crc;
+            record.crc = Some(crc);
         }
         debug_assert_eq!(self.written, self.layout.offset);
         Ok(())
     }
 
+    /// Writes the local header of a member and records it for the central
+    /// directory. Returns whether the member uses ZIP64.
     async fn start_member(
         &mut self,
         name: &str,
@@ -281,6 +474,22 @@ impl<W: AsyncWrite + Unpin> ZipWriter<W> {
         size: u64,
         modified: Option<SystemTime>,
     ) -> Result<bool, ZipError> {
+        let (header, record) = self.member(name, is_dir, size, modified)?;
+        let zip64 = record.zip64;
+        self.put(&header).await?;
+        self.central.push(record);
+        Ok(zip64)
+    }
+
+    /// Accounts for a member in the layout and builds its local header and
+    /// its central directory record.
+    fn member(
+        &mut self,
+        name: &str,
+        is_dir: bool,
+        size: u64,
+        modified: Option<SystemTime>,
+    ) -> Result<(Vec<u8>, CentralRecord), ZipError> {
         let name_len = validate_name(name, is_dir)?;
         let mut name_bytes = Vec::with_capacity(name_len);
         name_bytes.extend_from_slice(name.as_bytes());
@@ -324,20 +533,19 @@ impl<W: AsyncWrite + Unpin> ZipWriter<W> {
             put_u64(&mut h, size);
         }
         put_extra_time(&mut h, unix_time);
-        self.put(&h).await?;
 
-        self.central.push(CentralRecord {
+        let record = CentralRecord {
             name: name_bytes,
             is_dir,
             zip64,
-            crc: 0,
+            crc: if is_dir { Some(0) } else { None },
             size: if is_dir { 0 } else { size },
             offset,
             dos_time,
             dos_date,
             unix_time,
-        });
-        Ok(zip64)
+        };
+        Ok((h, record))
     }
 
     /// Writes the central directory and returns the underlying writer.
@@ -346,6 +554,9 @@ impl<W: AsyncWrite + Unpin> ZipWriter<W> {
         let records = std::mem::take(&mut self.central);
         let mut block = Vec::with_capacity(64 * 1024);
         for r in &records {
+            let crc = r.crc.ok_or_else(|| {
+                ZipError::MissingCrc(String::from_utf8_lossy(&r.name).into_owned())
+            })?;
             let version = if r.zip64 {
                 VERSION_ZIP64
             } else {
@@ -362,7 +573,7 @@ impl<W: AsyncWrite + Unpin> ZipWriter<W> {
             put_u16(&mut block, 0);
             put_u16(&mut block, r.dos_time);
             put_u16(&mut block, r.dos_date);
-            put_u32(&mut block, r.crc);
+            put_u32(&mut block, crc);
             let size32 = if r.zip64 {
                 U32_MAX as u32
             } else {

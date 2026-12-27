@@ -10,6 +10,7 @@ use fileport_core::{Mounts, Registry};
 use metrics_exporter_prometheus::PrometheusHandle;
 
 use crate::admin::oidc::Oidc;
+use crate::checksums::ChecksumCache;
 use crate::config::Config;
 use crate::db::Db;
 use crate::security::crypto::{PasswordHasherPool, Signer, TokenVault, sha256_hex};
@@ -43,6 +44,8 @@ pub struct Inner {
     pub downloads: Arc<Concurrency<ClientKey>>,
     pub archives: Arc<Concurrency<ClientKey>>,
     pub uploads: Arc<Concurrency<ClientKey>>,
+    /// Checksums of files recently put into archives, for resumed downloads.
+    pub checksums: ChecksumCache,
     pub metrics: Option<PrometheusHandle>,
     /// Cache-busting version of the embedded static assets.
     pub asset_version: String,
@@ -88,6 +91,7 @@ impl AppState {
             downloads: Concurrency::new(l.downloads_per_client, usize::MAX),
             archives: Concurrency::new(l.archives_per_client, l.archives_total),
             uploads: Concurrency::new(l.uploads_per_client, l.uploads_total),
+            checksums: ChecksumCache::default(),
             metrics,
             asset_version,
             mounts,

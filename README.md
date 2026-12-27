@@ -12,7 +12,8 @@ delete your files, and it does not need to own your storage.
 - **Folders as ZIP, streamed.** Archives are written on the fly without
   compression and without temporary files. Memory use stays constant
   (about 20 MB while streaming a 15 GB folder) and the exact size is known
-  up front, so browsers show real progress.
+  up front, so browsers show real progress. An interrupted ZIP download can
+  be resumed like a file (`wget -c`, `curl -C -`, the browser's "resume").
 - **Upload shares (file drop).** Recipients can hand in files without seeing
   what is already there. Only possible on volumes explicitly marked writable.
 - **Password, expiry date, download limit** per share; links can be revoked
@@ -206,8 +207,8 @@ requests_burst = 100
 downloads_per_client = 8              # simultaneous
 archives_total = 8                    # simultaneous ZIP downloads
 archives_per_client = 2
-archive_max_entries = 50000
-archive_max_bytes = 214748364800      # 200 GiB
+archive_max_entries = 50000           # larger folders are refused as ZIP (403)
+archive_max_bytes = 214748364800      # 200 GiB, likewise
 uploads_total = 16
 uploads_per_client = 4
 upload_max_file_bytes = 10737418240   # 10 GiB, upper bound for every upload share
@@ -241,6 +242,20 @@ sets the log filter, for example `info` or `fileport_server=debug`.
 - **Download limit:** every started file download and every ZIP counts as
   one. Resuming an interrupted download does not count again, and can still
   be finished from the same browser after the limit has been reached.
+- **Resuming a ZIP:** the archive is not stored anywhere; a resumed
+  download gets the missing part generated again. The files before that
+  point are not sent a second time, but their checksums are needed for the
+  end of the archive. Each replica remembers the checksums of files it has
+  put into archives (in memory); what it does not know it reads from storage
+  in the background while the rest is already being sent. Resuming on
+  another replica or after a restart therefore causes read load, but no
+  delay at the start. If the folder changed in the meantime, the two parts
+  do not fit together: clients that send `If-Range` (browsers) get the new
+  archive from the start; with tools that do not (`wget -c`) the result is
+  a damaged archive that has to be downloaded again.
+- **Folders too large for one ZIP** (`archive_max_bytes`,
+  `archive_max_entries`) are answered with `403` and a page naming the
+  limit. Sub-folders and single files can still be downloaded.
 - **Folders are live:** a folder share shows what is in the folder at the
   time of the visit.
 - **Hidden files and symbolic links** are neither listed nor served

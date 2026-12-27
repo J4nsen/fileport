@@ -11,6 +11,12 @@ pub struct WalkLimits {
     pub max_depth: usize,
 }
 
+impl WalkLimits {
+    /// The [`StorageError::LimitExceeded`] reason for a tree whose files
+    /// are larger in total than `max_total_bytes`.
+    pub const TOO_LARGE: &'static str = "total size too large";
+}
+
 /// An entry found by [`walk`]; `path` is relative to the walk root.
 #[derive(Debug, Clone)]
 pub struct WalkEntry {
@@ -55,7 +61,7 @@ pub async fn walk(
             } else {
                 total = total.saturating_add(child.size);
                 if total > limits.max_total_bytes {
-                    return Err(StorageError::LimitExceeded("total size too large"));
+                    return Err(StorageError::LimitExceeded(WalkLimits::TOO_LARGE));
                 }
             }
             out.push(WalkEntry {

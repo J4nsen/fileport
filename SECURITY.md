@@ -90,6 +90,12 @@ metrics are on a third port that is not routed at all.
 - ZIP archives are streamed with a size announced in advance. If a file
   shrinks or disappears during the download, the connection is aborted
   instead of delivering a silently damaged archive.
+- A ZIP download can be resumed with a range request. That makes the server
+  read the files before the requested position to compute their checksums,
+  unless it remembers them, without sending anything. Such a request holds
+  one of the client's archive slots until it is answered or the client goes
+  away, so the read load a visitor can cause is bounded by the same limits
+  as for downloading the archive.
 
 ### Uploads (file drop)
 

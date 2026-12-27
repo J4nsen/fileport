@@ -9,7 +9,7 @@ use std::process::Command;
 use std::task::{Context, Poll};
 use std::time::{Duration, UNIX_EPOCH};
 
-use fileport_zip::{Member, ZipError, ZipWriter, archive_size};
+use fileport_zip::{Member, Resume, ZipError, ZipWriter, archive_layout, archive_size};
 use tokio::io::{AsyncReadExt, AsyncWrite};
 
 struct Item {
@@ -40,16 +40,83 @@ fn members(items: &[Item]) -> Vec<Member<'_>> {
 }
 
 async fn build(items: &[Item]) -> Vec<u8> {
-    let mtime = Some(UNIX_EPOCH + Duration::from_secs(1_798_378_662));
+    let mtime = Some(UNIX_EPOCH + Duration::from_secs(MTIME));
     let mut zip = ZipWriter::new(Vec::new());
     for item in items {
         match &item.data {
             None => zip.add_dir(item.name, mtime).await.unwrap(),
-            Some(data) => zip
-                .add_file(item.name, data.len() as u64, mtime, data.as_slice())
-                .await
-                .unwrap(),
+            Some(data) => {
+                zip.add_file(item.name, data.len() as u64, mtime, data.as_slice())
+                    .await
+                    .unwrap();
+            }
         }
+    }
+    zip.finish().await.unwrap()
+}
+
+const MTIME: u64 = 1_798_378_662;
+
+fn crc32(data: &[u8]) -> u32 {
+    let mut hasher = crc32fast::Hasher::new();
+    hasher.update(data);
+    hasher.finalize()
+}
+
+/// Builds the part of the archive from `start` on, reading only the file
+/// data at or after that position.
+async fn build_from(items: &[Item], start: u64) -> Vec<u8> {
+    let mtime = Some(UNIX_EPOCH + Duration::from_secs(MTIME));
+    let mut zip = ZipWriter::resume(Vec::new(), start);
+    let mut late = Vec::new();
+    for (i, item) in items.iter().enumerate() {
+        let Some(data) = &item.data else {
+            zip.add_dir(item.name, mtime).await.unwrap();
+            continue;
+        };
+        let size = data.len() as u64;
+        match zip.plan_file(item.name, size).unwrap() {
+            Resume::Skip => {
+                // Checksums may be known right away or only before `finish`.
+                if i.is_multiple_of(2) {
+                    zip.skip_file(item.name, size, mtime, Some(crc32(data)))
+                        .unwrap();
+                } else {
+                    let member = zip.skip_file(item.name, size, mtime, None).unwrap();
+                    late.push((member, crc32(data)));
+                }
+            }
+            Resume::From(0) => {
+                let crc = zip
+                    .add_file(item.name, size, mtime, data.as_slice())
+                    .await
+                    .unwrap();
+                assert_eq!(crc, crc32(data));
+            }
+            Resume::From(offset) => {
+                assert!(offset <= size);
+                let (head, tail) = data.split_at(offset as usize);
+                // Either the checksum of the whole file is known, or it is
+                // derived from that of the part that is not read.
+                if start.is_multiple_of(2) {
+                    zip.add_file_tail(item.name, size, mtime, offset, tail, crc32(data))
+                        .await
+                        .unwrap();
+                } else {
+                    let prefix = crc32(head);
+                    let crc = zip
+                        .add_file_tail_hashed(item.name, size, mtime, offset, tail, async move {
+                            Ok(prefix)
+                        })
+                        .await
+                        .unwrap();
+                    assert_eq!(crc, crc32(data));
+                }
+            }
+        }
+    }
+    for (member, crc) in late {
+        zip.set_crc(member, crc);
     }
     zip.finish().await.unwrap()
 }
@@ -236,6 +303,98 @@ impl AsyncWrite for SparseFile {
     }
 }
 
+/// A resumed archive is byte for byte the tail of the complete one, wherever
+/// the cut falls: inside a header, inside file data, inside a descriptor or
+/// inside the central directory.
+#[tokio::test]
+async fn resuming_yields_the_exact_tail() {
+    let items = [
+        file("a.txt", "hello world"),
+        dir("docs"),
+        file("docs/empty", ""),
+        file("docs/Übersicht.pdf", (0..200u8).collect::<Vec<u8>>()),
+        dir("docs/leer"),
+        file("z/last.bin", vec![7u8; 33]),
+    ];
+    let full = build(&items).await;
+    let layout = archive_layout(members(&items)).unwrap();
+    assert_eq!(layout.size, full.len() as u64);
+    // The central directory starts with the signature of its first record.
+    let central = layout.central_directory as usize;
+    assert_eq!(full[central..central + 4], [b'P', b'K', 1, 2]);
+    assert!(!full[..central].windows(4).any(|w| w == [b'P', b'K', 1, 2]));
+    for start in 0..=full.len() + 2 {
+        let tail = build_from(&items, start as u64).await;
+        let expected = &full[start.min(full.len())..];
+        assert!(tail == expected, "resumed at {start} of {}", full.len());
+    }
+
+    // The same with data larger than the copy buffer.
+    let big: Vec<u8> = (0..700_000u32).map(|i| (i * 31 + i / 251) as u8).collect();
+    let items = [
+        file("one.bin", big.clone()),
+        file("two.bin", big[..300_001].to_vec()),
+        file("three.txt", "end"),
+    ];
+    let full = build(&items).await;
+    let len = full.len();
+    for start in [
+        1,
+        37,
+        131_072,
+        131_073,
+        699_999,
+        700_038,
+        700_100,
+        900_000,
+        len - 23,
+        len - 1,
+    ] {
+        let tail = build_from(&items, start as u64).await;
+        assert!(tail == full[start..], "resumed at {start} of {len}");
+    }
+}
+
+#[tokio::test]
+async fn resuming_needs_every_checksum() {
+    let mtime = Some(UNIX_EPOCH + Duration::from_secs(MTIME));
+    let full = build(&[file("a.txt", "hello"), file("b.txt", "world")]).await;
+
+    // A skipped member without checksum cannot be finished.
+    let mut zip = ZipWriter::resume(Vec::new(), full.len() as u64 - 10);
+    zip.skip_file("a.txt", 5, mtime, None).unwrap();
+    zip.skip_file("b.txt", 5, mtime, Some(crc32(b"world")))
+        .unwrap();
+    match zip.finish().await {
+        Err(ZipError::MissingCrc(name)) => assert_eq!(name, "a.txt"),
+        other => panic!("unexpected: {:?}", other.map(|v| v.len())),
+    }
+
+    // Members at or after the resume position cannot be skipped.
+    let mut zip = ZipWriter::resume(Vec::new(), 40);
+    assert_eq!(zip.plan_file("a.txt", 5).unwrap(), Resume::From(0));
+    assert!(matches!(
+        zip.skip_file("a.txt", 5, mtime, Some(0)),
+        Err(ZipError::NotSkippable(_))
+    ));
+
+    // A source that ends early is an error for a resumed member, too.
+    let mut zip = ZipWriter::resume(Vec::new(), 46);
+    assert_eq!(zip.plan_file("a.txt", 5).unwrap(), Resume::From(2));
+    let err = zip
+        .add_file_tail("a.txt", 5, mtime, 2, &b"l"[..], 0)
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        err,
+        ZipError::SourceTruncated {
+            expected: 5,
+            actual: 3,
+            ..
+        }
+    ));
+}
+
 /// Members and offsets beyond 4 GiB. Slow in debug builds, run with
 /// `cargo test --release -p fileport-zip -- --ignored`.
 #[tokio::test]
@@ -281,16 +440,22 @@ async fn zip64_members_and_offsets() {
         len: 0,
     };
     let mut zip = ZipWriter::new(out);
+    // CRC-32 of every file and the archive position after each member.
+    let mut crcs = Vec::new();
+    let mut ends = Vec::new();
     for m in &items {
-        if m.is_dir {
+        let crc = if m.is_dir {
             zip.add_dir(m.name, None).await.unwrap();
+            0
         } else if m.size == 5 {
-            zip.add_file(m.name, 5, None, &b"hello"[..]).await.unwrap();
+            zip.add_file(m.name, 5, None, &b"hello"[..]).await.unwrap()
         } else {
             zip.add_file(m.name, m.size, None, tokio::io::repeat(0).take(m.size))
                 .await
-                .unwrap();
-        }
+                .unwrap()
+        };
+        crcs.push(crc);
+        ends.push(zip.bytes_written());
     }
     let written = zip.bytes_written();
     drop(zip.finish().await.unwrap());
@@ -317,5 +482,47 @@ async fn zip64_members_and_offsets() {
         check_with_tools(&path) > 0,
         "no external zip tool installed"
     );
+
+    // Resuming beyond 4 GiB: inside the data of "nearly.bin" (100 bytes
+    // before its end, the descriptor being 24 bytes), inside its descriptor,
+    // and inside the central directory.
+    let nearly_end = ends[3];
+    for start in [nearly_end - 24 - 100, nearly_end - 7, expected - 150] {
+        let mut zip = ZipWriter::resume(Vec::new(), start);
+        for (m, crc) in items.iter().zip(&crcs) {
+            if m.is_dir {
+                zip.add_dir(m.name, None).await.unwrap();
+                continue;
+            }
+            match zip.plan_file(m.name, m.size).unwrap() {
+                Resume::Skip => {
+                    zip.skip_file(m.name, m.size, None, Some(*crc)).unwrap();
+                }
+                Resume::From(0) => {
+                    assert_eq!(m.size, 5, "{}", m.name);
+                    zip.add_file(m.name, 5, None, &b"hello"[..]).await.unwrap();
+                }
+                Resume::From(offset) => {
+                    assert_eq!(m.name, "nearly.bin");
+                    zip.add_file_tail(
+                        m.name,
+                        m.size,
+                        None,
+                        offset,
+                        tokio::io::repeat(0).take(m.size - offset),
+                        *crc,
+                    )
+                    .await
+                    .unwrap();
+                }
+            }
+        }
+        let tail = zip.finish().await.unwrap();
+        let mut file = File::open(&path).unwrap();
+        file.seek(SeekFrom::Start(start)).unwrap();
+        let mut on_disk = Vec::new();
+        file.read_to_end(&mut on_disk).unwrap();
+        assert!(tail == on_disk, "resumed at {start} of {expected}");
+    }
     std::fs::remove_file(&path).unwrap();
 }
