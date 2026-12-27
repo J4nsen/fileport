@@ -838,7 +838,7 @@ checksum = "64cd1e32ddd350061ae6edb1b082d7c54915b5c672c389143b9a63403a109f24"
 
 [[package]]
 name = "fileport-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "async-trait",
  "serde",
@@ -849,7 +849,7 @@ dependencies = [
 
 [[package]]
 name = "fileport-provider-local"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "async-trait",
  "cap-std",
@@ -862,7 +862,7 @@ dependencies = [
 
 [[package]]
 name = "fileport-server"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "argon2",
@@ -907,7 +907,7 @@ dependencies = [
 
 [[package]]
 name = "fileport-zip"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "crc32fast",
  "tempfile",

@@ -11,7 +11,7 @@ workspace = true
 [dependencies]
 async-trait = "0.1.95"
 cap-std = "4.0.3"
-fileport-core = { version = "0.1.0", path = "../fileport-core" }
+fileport-core = { version = "0.2.0", path = "../fileport-core" }
 serde = { version = "1.0.230", features = ["derive"] }
 tokio = { version = "1.55.0", features = ["fs", "rt", "io-util"] }
 toml = "1.2.3"
