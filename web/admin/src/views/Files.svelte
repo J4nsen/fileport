@@ -247,4 +247,53 @@
     opacity: 0.6;
     transition: opacity 0.2s 0.15s;
   }
+  /* As a list: the name on top, size and date in a line below it, the
+     share button to the right of both. */
+  @media (max-width: 900px) {
+    tr {
+      grid-template-columns: auto 1fr auto;
+      align-items: center;
+      padding: 0 10px 0 14px;
+    }
+    td:nth-child(1) {
+      grid-column: 1 / 3;
+    }
+    td:nth-child(2),
+    td:nth-child(3) {
+      grid-row: 2;
+      margin-top: -6px;
+      padding-bottom: 10px;
+      text-align: left;
+      font-size: 0.8rem;
+    }
+    td:nth-child(2) {
+      grid-column: 1;
+      /* In line with the name, past its icon. */
+      padding-left: 28px;
+    }
+    td:nth-child(2):not(:empty) + td:not(:empty)::before {
+      margin: 0 6px;
+      content: "·";
+    }
+    td:nth-child(3) {
+      grid-column: 2;
+    }
+    td:nth-child(4) {
+      grid-column: 3;
+      grid-row: 1 / 3;
+      padding-left: 10px;
+    }
+    .entry {
+      display: flex;
+      min-height: 44px;
+      padding: 8px 0;
+    }
+    .mounts {
+      gap: 8px;
+      margin-bottom: 12px;
+    }
+    .mount {
+      padding: 8px 12px;
+    }
+  }
 </style>

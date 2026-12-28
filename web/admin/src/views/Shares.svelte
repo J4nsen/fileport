@@ -174,9 +174,13 @@
                 </div>
               </td>
               <td><span class="badge {s.status}">{t(`status.${s.status}`)}</span></td>
-              <td class="when">{usage(s)}</td>
-              <td class="when">{s.expires_at ? formatTime(s.expires_at) : t("app.unlimited")}</td>
-              <td class="when">{formatTime(s.created_at)}<br /><small>{s.created_by_name}</small></td>
+              <td class="when" data-label={t("shares.usage")}>{usage(s)}</td>
+              <td class="when" data-label={t("shares.expires")}>
+                {s.expires_at ? formatTime(s.expires_at) : t("app.unlimited")}
+              </td>
+              <td class="when" data-label={t("shares.created")}>
+                {formatTime(s.created_at)}<br /><small>{s.created_by_name}</small>
+              </td>
               <td class="num">
                 <div class="acts">
                   <button
@@ -313,5 +317,38 @@
   }
   .dim strong {
     color: var(--muted);
+  }
+  /* As a list: the target and its status on top, then one line per value
+     with its column heading in front, then the actions. */
+  @media (max-width: 900px) {
+    tr {
+      grid-template-columns: 1fr auto;
+      gap: 6px 10px;
+      align-items: start;
+      padding-bottom: 6px;
+    }
+    .what {
+      min-width: 0;
+      max-width: none;
+      margin-bottom: 4px;
+    }
+    td[data-label],
+    td.num {
+      grid-column: 1 / -1;
+    }
+    td[data-label] {
+      text-align: right;
+    }
+    td[data-label]::before {
+      float: left;
+      margin-right: 12px;
+      content: attr(data-label);
+    }
+    .acts {
+      display: flex;
+      justify-content: space-between;
+      max-width: 340px;
+      margin-left: auto;
+    }
   }
 </style>

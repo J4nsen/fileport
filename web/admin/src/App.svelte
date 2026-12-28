@@ -136,6 +136,7 @@
     display: grid;
     place-items: center;
     min-height: 100vh;
+    min-height: 100dvh;
     padding: 20px;
   }
   .gate {
@@ -163,6 +164,7 @@
     display: grid;
     grid-template-columns: 232px 1fr;
     min-height: 100vh;
+    min-height: 100dvh;
   }
   aside {
     position: sticky;
@@ -171,6 +173,7 @@
     flex-direction: column;
     gap: 22px;
     height: 100vh;
+    height: 100dvh;
     padding: 20px 14px;
     border-right: 1px solid var(--border);
     background: var(--sidebar);
@@ -268,27 +271,47 @@
   .toast.error {
     color: var(--err);
   }
-  @media (max-width: 760px) {
+  @media (max-width: 900px) {
     .shell {
-      grid-template-columns: 1fr;
+      display: block;
     }
+    /* The sidebar splits up: brand and account form a bar at the top, the
+       navigation is pinned to the bottom edge, within reach of a thumb. */
     aside {
       position: static;
       flex-direction: row;
-      flex-wrap: wrap;
       align-items: center;
+      justify-content: space-between;
       gap: 10px;
       height: auto;
-      padding: 10px 12px;
+      padding: 8px max(12px, env(safe-area-inset-right)) 8px max(12px, env(safe-area-inset-left));
+      padding-top: max(8px, env(safe-area-inset-top));
       border-right: 0;
       border-bottom: 1px solid var(--border);
     }
-    nav {
-      display: flex;
-      flex: 1;
+    .brand {
+      padding: 0;
     }
-    nav a span {
-      display: none;
+    nav {
+      position: fixed;
+      right: 0;
+      bottom: 0;
+      left: 0;
+      z-index: 10;
+      grid-template-columns: repeat(3, 1fr);
+      gap: 4px;
+      padding: 6px max(8px, env(safe-area-inset-right)) calc(6px + env(safe-area-inset-bottom))
+        max(8px, env(safe-area-inset-left));
+      border-top: 1px solid var(--border);
+      background: var(--sidebar);
+    }
+    nav a {
+      flex-direction: column;
+      justify-content: center;
+      gap: 2px;
+      min-width: 0;
+      padding: 6px 4px;
+      font-size: 0.72rem;
     }
     .user {
       margin: 0;
@@ -300,7 +323,14 @@
       display: none;
     }
     main {
-      padding: 18px 12px 40px;
+      padding: 16px max(12px, env(safe-area-inset-right)) calc(88px + env(safe-area-inset-bottom))
+        max(12px, env(safe-area-inset-left));
+    }
+    .toasts {
+      right: 12px;
+      bottom: calc(76px + env(safe-area-inset-bottom));
+      left: 12px;
+      justify-items: center;
     }
   }
 </style>

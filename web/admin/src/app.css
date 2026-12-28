@@ -48,6 +48,10 @@
   box-sizing: border-box;
 }
 
+html {
+  -webkit-text-size-adjust: 100%;
+}
+
 html,
 body {
   height: 100%;
@@ -293,8 +297,11 @@ tbody tr:last-child td {
   border-bottom: 0;
 }
 
-tbody tr.hover:hover {
-  background: var(--accent-soft);
+/* Touch screens keep :hover on the row that was tapped last. */
+@media (hover: hover) {
+  tbody tr.hover:hover {
+    background: var(--accent-soft);
+  }
 }
 
 .num {
@@ -379,4 +386,108 @@ td.when {
 .toolbar select {
   width: auto;
   background: var(--surface);
+}
+
+/* ---- touch screens ---- */
+
+@media (pointer: coarse) {
+  .btn {
+    min-height: 44px;
+  }
+
+  .btn.small {
+    min-height: 38px;
+    padding: 6px 12px;
+  }
+
+  .iconbtn {
+    width: 42px;
+    height: 42px;
+  }
+
+  /* iOS zooms into a focused field whose text is smaller than 16px. */
+  input[type="text"],
+  input[type="number"],
+  input[type="search"],
+  input[type="datetime-local"],
+  select {
+    min-height: 44px;
+    font-size: 16px;
+  }
+}
+
+/* ---- narrow screens ---- */
+
+@media (max-width: 900px) {
+  h1 {
+    font-size: 1.25rem;
+  }
+
+  .page-head {
+    gap: 10px;
+    margin-bottom: 14px;
+  }
+
+  .toolbar {
+    width: 100%;
+  }
+
+  .toolbar input[type="search"] {
+    flex: 1 1 120px;
+    width: auto;
+  }
+
+  .toolbar .btn {
+    flex: 1 0 auto;
+  }
+
+  .row {
+    flex-wrap: wrap;
+  }
+
+  .row > input,
+  .row > select {
+    flex: 1 1 150px;
+  }
+
+  .actions > .btn {
+    flex: 1;
+  }
+
+  /* A table becomes a list: each row is a block that its view lays out
+     as a grid, so nothing has to be scrolled sideways. */
+  .table-wrap {
+    overflow-x: visible;
+  }
+
+  table,
+  tbody {
+    display: block;
+  }
+
+  thead {
+    display: none;
+  }
+
+  tr {
+    display: grid;
+    padding: 12px 14px;
+    border-bottom: 1px solid var(--border);
+  }
+
+  tbody tr:last-child {
+    border-bottom: 0;
+  }
+
+  td {
+    display: block;
+    min-width: 0;
+    padding: 0;
+    border: 0;
+  }
+
+  td.num,
+  td.when {
+    white-space: normal;
+  }
 }

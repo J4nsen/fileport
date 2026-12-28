@@ -45,6 +45,7 @@ html { -webkit-text-size-adjust: 100%; }
 body {
   margin: 0;
   min-height: 100vh;
+  min-height: 100dvh;
   display: flex;
   flex-direction: column;
   background: linear-gradient(180deg, var(--bg-accent), var(--bg) 320px) no-repeat var(--bg);
@@ -226,7 +227,7 @@ a:hover { text-decoration: underline; }
 .more-body { padding: 0 18px 18px; color: var(--muted); font-size: .92rem; }
 .more-body p { margin: 0 0 12px; overflow-wrap: anywhere; }
 .more-body p:last-child { margin-bottom: 0; }
-.copyfield { display: grid; gap: 6px; margin: 0 0 14px; color: var(--text); font-weight: 600; }
+.copyfield { display: grid; grid-template-columns: minmax(0, 1fr); gap: 6px; margin: 0 0 14px; color: var(--text); font-weight: 600; }
 .copyrow { display: flex; gap: 8px; }
 
 .copyrow input {
@@ -279,7 +280,11 @@ html:not(.js) [data-copy] { display: none; }
 
 .files td { padding: 0 16px; border-bottom: 1px solid var(--border); }
 .files tbody tr:last-child td { border-bottom: 0; }
-.files tbody tr:hover { background: var(--accent-soft); }
+
+/* Touch screens keep :hover on the row that was tapped last. */
+@media (hover: hover) {
+  .files tbody tr:hover { background: var(--accent-soft); }
+}
 
 .files .num, .files .when {
   white-space: nowrap;
@@ -390,11 +395,65 @@ html:not(.js) [data-copy] { display: none; }
 
 .foot .icon { width: 14px; height: 14px; }
 
+/* ---- touch screens ---- */
+
+@media (pointer: coarse) {
+  .btn { min-height: 44px; }
+  .iconbtn { width: 44px; height: 44px; }
+  .entry { min-height: 48px; }
+  .more summary { padding: 16px 18px; }
+  /* iOS zooms into a focused field whose text is smaller than 16px. */
+  .field input, .copyrow input { font-size: 16px; }
+}
+
+/* ---- narrow screens ---- */
+
 @media (max-width: 640px) {
-  .shell { padding: 24px 12px 16px; }
-  .head { flex-wrap: wrap; }
+  .shell {
+    padding: 24px max(12px, env(safe-area-inset-right)) 16px max(12px, env(safe-area-inset-left));
+    padding-top: max(24px, env(safe-area-inset-top));
+  }
+
+  .foot { padding-bottom: calc(20px + env(safe-area-inset-bottom)); }
+  h1 { font-size: 1.3rem; }
+  .head { flex-wrap: wrap; align-items: flex-start; gap: 12px 14px; }
+  .head-icon { width: 46px; height: 46px; }
   .head .btn { width: 100%; }
-  .files .when, .files thead { display: none; }
-  .files td { padding: 0 12px; }
   .card.center { padding: 32px 20px; margin-top: 2vh; }
+  .card.center .btn.large { width: 100%; }
+
+  /* The table becomes a list: the name on top, size and date in a line
+     below it, the download button to the right of both. */
+  .files, .files tbody { display: block; }
+  .files thead { display: none; }
+
+  .files tr {
+    display: grid;
+    grid-template-columns: auto 1fr auto;
+    align-items: center;
+    padding: 0 4px 0 14px;
+    border-bottom: 1px solid var(--border);
+  }
+
+  .files tbody tr:last-child { border-bottom: 0; }
+  .files td { display: block; min-width: 0; padding: 0; border: 0; }
+  .files td:first-child { grid-column: 1 / 3; }
+  .files td[colspan] { grid-column: 1 / -1; }
+  .entry { padding: 12px 0; }
+
+  .files td.num, .files td.when {
+    grid-row: 2;
+    margin-top: -8px;
+    padding-bottom: 10px;
+    text-align: left;
+    font-size: .8rem;
+  }
+
+  .files td.num:empty, .files td.when:empty { margin: 0; padding: 0; }
+  /* In line with the name, past its icon. */
+  .files td.num { grid-column: 1; padding-left: 32px; }
+  .files td.num:not(:empty) + td.when:not(:empty)::before { content: "·"; margin: 0 6px; }
+  .files td.num:empty + td.when { padding-left: 32px; }
+  .files td.when { grid-column: 2; }
+  .files td.act { grid-column: 3; grid-row: 1 / 3; width: auto; padding: 0 0 0 6px; }
 }

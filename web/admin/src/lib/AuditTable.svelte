@@ -64,4 +64,50 @@
     padding: 7px 12px;
     font-size: 0.85rem;
   }
+  /* As a list: action and time on top, then who it was and from where,
+     then the details. */
+  @media (max-width: 900px) {
+    /* Lines that wrap instead of a grid: a long address or a long action
+       name moves to a line of its own rather than squeezing its neighbour. */
+    tr {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 4px 12px;
+    }
+    /* Ends the first line after the time. */
+    tr::before {
+      flex: 0 0 100%;
+      order: 2;
+      margin-top: -4px;
+      content: "";
+    }
+    .compact td {
+      padding: 0;
+    }
+    td:nth-child(1) {
+      order: 1;
+      white-space: nowrap;
+    }
+    td:nth-child(2) {
+      flex: 1 1 auto;
+    }
+    .who {
+      flex: 1 1 auto;
+      order: 3;
+      max-width: none;
+    }
+    .ip {
+      order: 4;
+      max-width: 100%;
+      white-space: normal;
+      overflow-wrap: anywhere;
+    }
+    .detail {
+      flex: 0 0 100%;
+      order: 5;
+      min-width: 0;
+      max-width: none;
+    }
+  }
 </style>

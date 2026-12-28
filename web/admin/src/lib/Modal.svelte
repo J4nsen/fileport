@@ -46,6 +46,7 @@
   dialog {
     width: min(560px, calc(100vw - 24px));
     max-height: calc(100vh - 24px);
+    max-height: calc(100dvh - 24px);
     padding: 0;
     border: 1px solid var(--border);
     border-radius: 16px;
@@ -64,6 +65,7 @@
     display: flex;
     flex-direction: column;
     max-height: calc(100vh - 26px);
+    max-height: calc(100dvh - 26px);
   }
   header {
     display: flex;
@@ -81,5 +83,24 @@
   .body {
     padding: 20px 22px 22px;
     overflow-y: auto;
+    overscroll-behavior: contain;
+  }
+  /* On a phone the dialog is a sheet that rises from the bottom edge. */
+  @media (max-width: 640px) {
+    dialog,
+    dialog.wide {
+      width: 100%;
+      max-width: 100%;
+      margin: auto 0 0;
+      border-width: 1px 0 0;
+      border-radius: 18px 18px 0 0;
+    }
+    header {
+      padding: 10px 10px 10px 16px;
+    }
+    .body {
+      padding: 16px max(16px, env(safe-area-inset-right)) calc(16px + env(safe-area-inset-bottom))
+        max(16px, env(safe-area-inset-left));
+    }
   }
 </style>
