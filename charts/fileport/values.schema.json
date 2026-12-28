@@ -206,6 +206,16 @@
             "interval": { "type": "string" },
             "labels": { "type": "object" }
           }
+        },
+        "dashboard": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "enabled": { "type": "boolean" },
+            "namespace": { "type": "string" },
+            "labels": { "type": "object" },
+            "annotations": { "type": "object" }
+          }
         }
       }
     },

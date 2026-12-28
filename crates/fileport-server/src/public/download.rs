@@ -19,6 +19,7 @@ use super::PublicError;
 use super::share::{Resolved, WebShare, resolve};
 use crate::access::{self, RESUME_WINDOW};
 use crate::db::ShareKind;
+use crate::ops::Active;
 use crate::state::{AppState, Client};
 use crate::util::{self, ByteRange, attachment, parse_range};
 
@@ -36,6 +37,22 @@ pub(crate) struct Guarded<S, G> {
     /// mistake the data for complete.
     pub remaining: Option<u64>,
     pub kind: &'static str,
+    /// Counts the download as being sent, as long as `guard` is kept.
+    active: Option<Active>,
+}
+
+impl<S, G> Guarded<S, G> {
+    pub fn new(inner: S, guard: G, remaining: Option<u64>, kind: &'static str) -> Self {
+        Guarded {
+            inner,
+            guard: Some(guard),
+            remaining,
+            kind,
+            active: Some(Active::new(
+                metrics::gauge!("fileport_downloads_active", "kind" => kind),
+            )),
+        }
+    }
 }
 
 impl<S, G> Stream for Guarded<S, G>
@@ -63,6 +80,7 @@ where
                 // Not only when the body is dropped: on a connection that is
                 // kept open, that can be much later.
                 self.guard = None;
+                self.active = None;
                 if self.remaining.take().is_some_and(|missing| missing > 0) {
                     return Poll::Ready(Some(Err(io::Error::other("stream ended early"))));
                 }
@@ -199,12 +217,7 @@ impl FileHead {
         G: Send + Unpin + 'static,
     {
         let stream = ReaderStream::with_capacity(reader.reader.take(self.len), STREAM_CHUNK);
-        *self.res.body_mut() = Body::from_stream(Guarded {
-            inner: stream,
-            guard: Some(guard),
-            remaining: None,
-            kind,
-        });
+        *self.res.body_mut() = Body::from_stream(Guarded::new(stream, guard, None, kind));
         self.res
     }
 }

@@ -285,14 +285,14 @@ pub async fn archive(
                 .expect("ASCII"),
         );
     }
-    *res.body_mut() = Body::from_stream(Guarded {
-        inner: ReaderStream::with_capacity(reader.take(len), STREAM_CHUNK),
-        guard: Some(body_alive),
+    *res.body_mut() = Body::from_stream(Guarded::new(
+        ReaderStream::with_capacity(reader.take(len), STREAM_CHUNK),
+        body_alive,
         // If the writer fails, the response fails instead of ending as if
         // it were complete.
-        remaining: Some(len),
-        kind: "archive",
-    });
+        Some(len),
+        "archive",
+    ));
     Ok(res)
 }
 

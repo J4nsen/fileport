@@ -1,5 +1,5 @@
 # Test values: PostgreSQL with several replicas, Gateway API, existing
-# Secret, network policy and ServiceMonitor.
+# Secret, network policy, ServiceMonitor and Grafana dashboard.
 replicaCount: 3
 public:
   host: share.example.com
@@ -32,6 +32,11 @@ mounts:
 metrics:
   serviceMonitor:
     enabled: true
+  dashboard:
+    enabled: true
+    namespace: monitoring
+    annotations:
+      grafana_folder: Applications
 networkPolicy:
   enabled: true
   admin:

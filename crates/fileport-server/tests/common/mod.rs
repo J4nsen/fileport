@@ -15,6 +15,7 @@ use fileport_server::security::crypto::{random_token, sha256_hex};
 use fileport_server::state::{AppState, PeerAddr};
 use fileport_server::util::now;
 use http_body_util::BodyExt;
+use metrics_exporter_prometheus::PrometheusHandle;
 use tempfile::TempDir;
 use tower::ServiceExt;
 
@@ -154,6 +155,15 @@ impl TestApp {
     /// `limits` is the body of the `[limits]` table, `extra` further
     /// sections of the configuration.
     pub async fn with_config(limits: &str, extra: &str) -> TestApp {
+        Self::build(limits, extra, None).await
+    }
+
+    /// With the metrics endpoint switched on.
+    pub async fn with_metrics(metrics: PrometheusHandle) -> TestApp {
+        Self::build("", "", Some(metrics)).await
+    }
+
+    async fn build(limits: &str, extra: &str, metrics: Option<PrometheusHandle>) -> TestApp {
         let dir = TempDir::new().unwrap();
         let root = dir.path().join("files");
         fs::create_dir_all(root.join("docs/deep")).unwrap();
@@ -203,7 +213,7 @@ impl TestApp {
             inbox = dir.path().join("inbox").display(),
         );
         let config = Config::from_toml(&toml, |_| None).unwrap();
-        let state = AppState::new(config, None).await.unwrap();
+        let state = AppState::new(config, metrics).await.unwrap();
         TestApp {
             public: fileport_server::public::router(state.clone()),
             admin: fileport_server::admin::router(state.clone()),

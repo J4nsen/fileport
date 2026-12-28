@@ -23,6 +23,7 @@ use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
 use tower::ServiceExt;
 
+use crate::ops::Active;
 use crate::security::client_ip::client_ip;
 use crate::security::limit::ClientKey;
 use crate::state::{AppState, Client, PeerAddr};
@@ -120,7 +121,8 @@ pub async fn client_info(State(state): State<AppState>, mut req: Request, next: 
 
 type BoxedResponse = Pin<Box<dyn Future<Output = Response> + Send>>;
 
-/// Middleware: request counter, latency histogram and access log.
+/// Middleware: request counter, latency histogram, the number of requests
+/// in flight and the access log.
 ///
 /// Only the route template is recorded, never the request path: share URLs
 /// contain the secret token and must not end up in logs or metrics.
@@ -130,6 +132,10 @@ pub fn track(
     move |req: Request, next: Next| {
         Box::pin(async move {
             let started = Instant::now();
+            let _in_flight = Active::new(metrics::gauge!(
+                "fileport_http_requests_in_flight",
+                "listener" => listener
+            ));
             let method = req.method().clone();
             let route = req
                 .extensions()

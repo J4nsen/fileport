@@ -246,6 +246,21 @@ metrics:
     enabled: false
     interval: 30s
     labels: {}
+  # A Grafana dashboard for these metrics, as a ConfigMap that the dashboard
+  # sidecar of Grafana loads (part of kube-prometheus-stack and of the
+  # Grafana chart). The metrics have to be scraped for it to show anything,
+  # for example with serviceMonitor.enabled.
+  dashboard:
+    enabled: false
+    # Namespace of the ConfigMap, if the sidecar only looks into Grafana's
+    # own. Default: the namespace of the release.
+    namespace: ""
+    # The label the sidecar selects ConfigMaps by.
+    labels:
+      grafana_dashboard: "1"
+    # For example the folder to put it in:
+    #   grafana_folder: Applications
+    annotations: {}
 
 networkPolicy:
   enabled: false

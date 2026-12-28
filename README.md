@@ -161,7 +161,8 @@ image: `helm install fileport oci://ghcr.io/j4nsen/charts/fileport --version
   account at your identity provider can create shares.
 - **Mounts are configuration, not data:** which directories can be shared is
   decided by the deployment. Nobody can add a path through the web interface.
-- `networkPolicy.enabled`, `metrics.serviceMonitor.enabled` and the other
+- `networkPolicy.enabled`, `metrics.serviceMonitor.enabled`,
+  `metrics.dashboard.enabled` (see [Metrics](#metrics)) and the other
   options are documented in [`charts/fileport/values.yaml`](charts/fileport/values.yaml).
 
 ### Authelia
@@ -297,6 +298,42 @@ rclone sync :webdav: ./target --webdav-url https://share.example.com/dav/<token>
   `--checkers` and `--transfers`.
 - Tested with rclone. File managers of desktop systems speak the same
   protocol but have not been tested.
+
+## Metrics
+
+The ops listener serves metrics for Prometheus at `/metrics`. With the
+chart, `metrics.serviceMonitor.enabled` has them scraped by the Prometheus
+Operator, and `metrics.dashboard.enabled` adds a Grafana dashboard for them
+as a ConfigMap that Grafana's dashboard sidecar loads (label
+`grafana_dashboard: "1"`, as in kube-prometheus-stack). Without the sidecar,
+import [`charts/fileport/dashboards/fileport.json`](charts/fileport/dashboards/fileport.json)
+by hand.
+
+| Metric | Labels | Meaning |
+|---|---|---|
+| `fileport_build_info` | `version` | always 1 |
+| `fileport_http_requests_total` | `listener`, `status` | requests answered |
+| `fileport_http_request_duration_seconds` | `listener` | histogram of the time until the response headers were ready; sending a download is not included |
+| `fileport_http_requests_in_flight` | `listener` | requests whose response headers are not ready yet |
+| `fileport_rate_limited_total` | | requests of visitors refused by the rate limit |
+| `fileport_shares` | `kind`, `status` | shares in the database |
+| `fileport_shares_created_total` | `kind` | shares created |
+| `fileport_downloads_total` | `kind` | downloads counted against the limit of a share (`file`, `archive`, `webdav`) |
+| `fileport_downloads_active` | `kind` | downloads being sent right now |
+| `fileport_sent_bytes_total` | `kind` | bytes of shared files sent |
+| `fileport_uploads_total` | | files received through drop shares |
+| `fileport_uploads_rejected_total` | `reason` | uploads refused or failed (`too_large`, `quota`, `busy`, …) |
+| `fileport_received_bytes_total` | | bytes received through drop shares |
+| `fileport_unlock_failed_total` | | wrong passwords for protected shares |
+| `fileport_unlock_blocked_total` | | password attempts refused after too many wrong ones |
+| `fileport_admin_logins_total` | | administrators signed in |
+| `fileport_admin_login_failed_total` | | sign-ins that failed or were not permitted |
+| `process_*` | | memory, CPU time, open files and start time of the process |
+
+`fileport_shares` comes from the database, so with several replicas each of
+them reports the same numbers: read it with `max`, not `sum`. Everything
+else is counted per replica. No metric carries a share, a path or a client
+address as a label.
 
 ## Behaviour worth knowing
 

@@ -3,7 +3,6 @@ use std::process::ExitCode;
 
 use anyhow::{Context, Result};
 use fileport_server::config::{Config, LogFormat};
-use metrics_exporter_prometheus::PrometheusBuilder;
 use tokio_util::sync::CancellationToken;
 use tracing_subscriber::EnvFilter;
 
@@ -95,9 +94,7 @@ async fn real_main() -> Result<()> {
     }
     init_logging(config.server.log_format);
 
-    let recorder = PrometheusBuilder::new().build_recorder();
-    let metrics = recorder.handle();
-    metrics::set_global_recorder(recorder).ok();
+    let metrics = fileport_server::ops::install_metrics()?;
     {
         // Histograms need periodic upkeep to bound their memory.
         let metrics = metrics.clone();

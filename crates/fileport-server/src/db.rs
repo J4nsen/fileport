@@ -32,6 +32,8 @@ pub enum ShareKind {
 }
 
 impl ShareKind {
+    pub const ALL: [ShareKind; 2] = [ShareKind::Download, ShareKind::Drop];
+
     pub fn as_str(self) -> &'static str {
         match self {
             ShareKind::Download => "download",
@@ -102,7 +104,26 @@ pub enum ShareStatus {
     Revoked,
 }
 
+impl ShareStatus {
+    pub const ALL: [ShareStatus; 4] = [
+        ShareStatus::Active,
+        ShareStatus::Expired,
+        ShareStatus::Exhausted,
+        ShareStatus::Revoked,
+    ];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ShareStatus::Active => "active",
+            ShareStatus::Expired => "expired",
+            ShareStatus::Exhausted => "exhausted",
+            ShareStatus::Revoked => "revoked",
+        }
+    }
+}
+
 impl Share {
+    /// [`Db::count_shares`] decides the same in SQL.
     pub fn status(&self, now: i64) -> ShareStatus {
         if self.revoked_at.is_some() {
             ShareStatus::Revoked
@@ -387,6 +408,32 @@ impl Db {
             .execute(&self.pool)
             .await?;
         Ok(result.rows_affected() > 0)
+    }
+
+    /// How many shares of each kind are in each status, for the metrics.
+    /// Combinations without shares are left out.
+    pub async fn count_shares(&self, now: i64) -> Result<Vec<(ShareKind, ShareStatus, u64)>> {
+        // The same order of checks as in `Share::status`.
+        let rows = sqlx::query(
+            "SELECT kind,              CASE WHEN revoked_at IS NOT NULL THEN 'revoked'                   WHEN expires_at IS NOT NULL AND expires_at <= $1 THEN 'expired'                   WHEN kind = 'download' AND max_downloads IS NOT NULL                        AND download_count >= max_downloads THEN 'exhausted'                   ELSE 'active' END AS status,              COUNT(*) AS shares              FROM shares GROUP BY 1, 2",
+        )
+        .bind(now)
+        .fetch_all(&self.pool)
+        .await?;
+        rows.iter()
+            .map(|row| {
+                let status = row.try_get::<String, _>("status")?;
+                let status = ShareStatus::ALL
+                    .into_iter()
+                    .find(|s| s.as_str() == status)
+                    .with_context(|| format!("unknown share status {status:?}"))?;
+                Ok((
+                    row.try_get::<String, _>("kind")?.parse()?,
+                    status,
+                    row.try_get::<i64, _>("shares")?.max(0) as u64,
+                ))
+            })
+            .collect()
     }
 
     /// Atomically counts one download. Returns false if the share has no

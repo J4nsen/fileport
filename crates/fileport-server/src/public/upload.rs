@@ -157,16 +157,27 @@ pub async fn put(
     body: Body,
 ) -> Result<Response, PublicError> {
     let r = drop_share(&state, &token, &headers).await?;
-    let name = FileName::parse(&name).map_err(|_| PublicError::BadName)?;
-    let declared = content_length(&headers)?;
-    if declared > max_file_bytes(&state, &r.share) {
+    counted(put_file(&state, &r, &name, &headers, &client, body).await)
+}
+
+async fn put_file(
+    state: &AppState,
+    r: &Resolved,
+    name: &str,
+    headers: &HeaderMap,
+    client: &Client,
+    body: Body,
+) -> Result<Response, PublicError> {
+    let name = FileName::parse(name).map_err(|_| PublicError::BadName)?;
+    let declared = content_length(headers)?;
+    if declared > max_file_bytes(state, &r.share) {
         return Err(PublicError::TooLarge);
     }
     let _slot = state
         .uploads
         .try_acquire(client.key)
         .ok_or(PublicError::Busy)?;
-    let reservation = Reservation::acquire(&state, &r.share, declared).await?;
+    let reservation = Reservation::acquire(state, &r.share, declared).await?;
 
     let mut incoming =
         Incoming::create(r.mount.provider.as_ref(), &r.root, &name, declared).await?;
@@ -184,7 +195,7 @@ pub async fn put(
     }
     let (stored, size) = incoming.finish().await?;
     reservation.commit(size).await?;
-    uploaded(&state, &r, &client, &stored, size).await;
+    uploaded(state, r, client, &stored, size).await;
 
     let mut res = StatusCode::CREATED.into_response();
     if let Ok(value) = HeaderValue::from_str(&encode_component(&stored)) {
@@ -200,13 +211,23 @@ pub async fn form(
     Path(token): Path<String>,
     headers: HeaderMap,
     Extension(client): Extension<Client>,
-    mut multipart: Multipart,
+    multipart: Multipart,
 ) -> Result<Response, PublicError> {
     let r = drop_share(&state, &token, &headers).await?;
+    counted(form_files(&state, &r, &headers, &client, multipart).await)
+}
+
+async fn form_files(
+    state: &AppState,
+    r: &Resolved,
+    headers: &HeaderMap,
+    client: &Client,
+    mut multipart: Multipart,
+) -> Result<Response, PublicError> {
     // The size of the individual files is not known up front; the size of
     // the whole request is an upper bound for each of them.
-    let request_len = content_length(&headers)?;
-    let max = max_file_bytes(&state, &r.share);
+    let request_len = content_length(headers)?;
+    let max = max_file_bytes(state, &r.share);
     let _slot = state
         .uploads
         .try_acquire(client.key)
@@ -227,7 +248,7 @@ pub async fn form(
         let filename = filename.rsplit(['/', '\\']).next().unwrap_or(filename);
         let name = FileName::parse(filename).map_err(|_| PublicError::BadName)?;
 
-        let reservation = Reservation::acquire(&state, &r.share, request_len.min(max)).await?;
+        let reservation = Reservation::acquire(state, &r.share, request_len.min(max)).await?;
         let mut incoming = Incoming::create(r.mount.provider.as_ref(), &r.root, &name, max).await?;
         loop {
             match tokio::time::timeout(IDLE_TIMEOUT, field.chunk()).await {
@@ -238,10 +259,18 @@ pub async fn form(
         }
         let (stored, size) = incoming.finish().await?;
         reservation.commit(size).await?;
-        uploaded(&state, &r, &client, &stored, size).await;
+        uploaded(state, r, client, &stored, size).await;
         count += 1;
     }
     Ok(Redirect::to(&format!("{}?uploaded={count}", r.base())).into_response())
+}
+
+/// Records why an upload into an existing drop share did not succeed.
+fn counted(result: Result<Response, PublicError>) -> Result<Response, PublicError> {
+    if let Err(e) = &result {
+        metrics::counter!("fileport_uploads_rejected_total", "reason" => e.code()).increment(1);
+    }
+    result
 }
 
 async fn uploaded(state: &AppState, r: &Resolved, client: &Client, name: &str, size: u64) {
