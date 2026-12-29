@@ -87,6 +87,22 @@ pub async fn run(
         })
     };
 
+    // Checksums reach the database shortly after they were computed, so
+    // that a download interrupted by a restart finds them there.
+    let checksums = {
+        let state = state.clone();
+        let shutdown = shutdown.clone();
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(Duration::from_secs(5));
+            loop {
+                tokio::select! {
+                    _ = shutdown.cancelled() => break,
+                    _ = tick.tick() => state.checksums.save(&state.db).await,
+                }
+            }
+        })
+    };
+
     // What deliveries run besides the public HTTP listener.
     let deliveries = futures_util::future::try_join_all(state.deliveries.iter().map(|delivery| {
         let (delivery, state, shutdown) = (delivery.clone(), state.clone(), shutdown.clone());
@@ -116,5 +132,8 @@ pub async fn run(
     );
     shutdown.cancel();
     let _ = housekeeping.await;
+    let _ = checksums.await;
+    // Of the downloads that ended with the listeners.
+    state.checksums.save(&state.db).await;
     result.map(|_| ())
 }

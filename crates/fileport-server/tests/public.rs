@@ -8,6 +8,7 @@ use std::io::{Cursor, Read};
 use axum::http::{Method, StatusCode};
 use common::{TestApp, get, req};
 use fileport_server::db::ShareKind;
+use fileport_server::state::AppState;
 use fileport_server::util::now;
 
 #[tokio::test]
@@ -452,6 +453,91 @@ async fn archives_can_be_resumed_without_cached_checksums() {
         assert!(part.bytes() == &full[start..=end], "{range}");
         zip::ZipArchive::new(Cursor::new(&full)).unwrap();
     }
+}
+
+/// Resuming on another replica, or after a restart: the checksums of the
+/// files that are not sent again come from the database.
+#[tokio::test]
+async fn resumed_archives_take_checksums_from_the_database() {
+    let app = TestApp::new().await;
+    let (token, _) = app.dir_share("docs").await;
+    let url = format!("/s/{token}/zip");
+    let (full, _) = docs_archive(&app, &token).await;
+    app.state.checksums.save(&app.state.db).await;
+
+    // A file that changes without its size or modification time changing
+    // is taken for the same file. Only reading it again would tell, so the
+    // old checksum in what follows shows that this did not happen.
+    let path = app.path("files/docs/deep/b.bin");
+    let modified = fs::metadata(&path).unwrap().modified().unwrap();
+    fs::write(&path, vec![8u8; 100_000]).unwrap();
+    let file = fs::File::options().write(true).open(&path).unwrap();
+    file.set_modified(modified).unwrap();
+    drop(file);
+
+    let directory = full
+        .windows(4)
+        .position(|w| w == b"PK\x01\x02")
+        .expect("central directory");
+    let data = full
+        .windows(1000)
+        .position(|w| w.iter().all(|b| *b == 7))
+        .expect("data of b.bin");
+    // Once with b.bin skipped entirely, once from the middle of it on.
+    for start in [directory, data + 50_000] {
+        // A replica that has not produced the archive: the same database
+        // and files, nothing in memory.
+        let replica = AppState::new(app.state.config.clone(), None).await.unwrap();
+        let public = fileport_server::public::router(replica);
+        let part = get(&url)
+            .header("range", &format!("bytes={start}-"))
+            .send(&public)
+            .await;
+        assert_eq!(part.status, StatusCode::PARTIAL_CONTENT);
+        assert!(
+            part.bytes()[directory - start..] == full[directory..],
+            "from {start}"
+        );
+    }
+
+    // Where nothing is known about the file, it is read, and the change
+    // shows.
+    let other = TestApp::new().await;
+    fs::write(other.path("files/docs/deep/b.bin"), vec![8u8; 100_000]).unwrap();
+    let (token, _) = other.dir_share("docs").await;
+    let part = get(&format!("/s/{token}/zip"))
+        .header("range", &format!("bytes={directory}-"))
+        .send(&other.public)
+        .await;
+    assert_eq!(part.status, StatusCode::PARTIAL_CONTENT);
+    assert_eq!(part.bytes().len(), full.len() - directory);
+    assert!(part.bytes() != &full[directory..]);
+}
+
+/// The database keeps checksums for a while after they were last confirmed.
+#[tokio::test]
+async fn old_checksums_are_removed() {
+    let app = TestApp::new().await;
+    let db = &app.state.db;
+    let ids = ["aa".to_owned(), "bb".to_owned(), "cc".to_owned()];
+    let entry = |i: usize, crc| (ids[i].clone(), crc);
+    let long_ago = now() - 8 * 86_400;
+    db.save_file_checksums(&[entry(0, 1), entry(1, 2), entry(2, u32::MAX)], long_ago)
+        .await
+        .unwrap();
+    // Confirmed, with a new value; twice in one go is no problem either.
+    db.save_file_checksums(&[entry(1, 5), entry(1, 5)], now())
+        .await
+        .unwrap();
+    db.save_file_checksums(&[entry(2, u32::MAX)], now() - 6 * 86_400)
+        .await
+        .unwrap();
+
+    app.state.housekeeping().await;
+    let mut left = db.file_checksums(&ids).await.unwrap();
+    left.sort();
+    assert_eq!(left, [entry(1, 5), entry(2, u32::MAX)]);
+    assert!(db.file_checksums(&[]).await.unwrap().is_empty());
 }
 
 #[tokio::test]

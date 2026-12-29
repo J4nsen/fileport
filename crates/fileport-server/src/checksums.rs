@@ -1,23 +1,40 @@
-//! A small in-memory cache of file checksums.
+//! Checksums of files, remembered for resumed archives.
 //!
 //! ZIP archives need the CRC-32 of every member. When a download is resumed
 //! in the middle of an archive, the files before the resume position are not
 //! sent again, but their checksums are still needed for the directory at the
-//! end of the archive. They are remembered here while an archive is
-//! produced, so that resuming usually does not have to read those files a
-//! second time.
+//! end of the archive. They are remembered while an archive is produced, so
+//! that resuming usually does not have to read those files a second time.
 //!
-//! The cache lives in memory of one replica; a miss only costs time.
+//! Every replica keeps them in memory and saves them to the database a few
+//! seconds later, where the other replicas and the next start find them. In
+//! the database they are confirmed about once a day for as long as the file
+//! keeps going into archives, and removed [`RETENTION`] after the last time.
+//!
+//! All of this is an optimisation: a checksum that is not found is computed
+//! from the file, which only costs time.
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::Mutex;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use fileport_core::VPath;
 use sha2::{Digest, Sha256};
 
+use crate::db::Db;
+use crate::util;
+
 /// About 5 MiB when full.
 const CAPACITY: usize = 100_000;
+
+/// How long the database keeps a checksum after it was last confirmed. A
+/// download is hardly resumed later than this.
+pub const RETENTION: Duration = Duration::from_secs(7 * 86_400);
+
+/// A checksum in the database is confirmed when its file goes into an
+/// archive again and this much time has passed, instead of on every
+/// download.
+const CONFIRM_AFTER: i64 = 86_400;
 
 /// Identifies one version of a file: mount, path, size and modification
 /// time. A file that changes without any of them changing is not noticed,
@@ -47,13 +64,45 @@ impl ChecksumKey {
         key.copy_from_slice(&digest[..16]);
         Some(ChecksumKey(u128::from_le_bytes(key)))
     }
+
+    /// The form the database stores. It does not reveal the path.
+    fn id(self) -> String {
+        format!("{:032x}", self.0)
+    }
+
+    fn from_id(id: &str) -> Option<ChecksumKey> {
+        u128::from_str_radix(id, 16).ok().map(ChecksumKey)
+    }
+}
+
+struct Entry {
+    crc: u32,
+    /// When the checksum was last on its way to the database; 0 if it came
+    /// from there, where it may be about to expire.
+    saved_at: i64,
 }
 
 #[derive(Default)]
 struct Entries {
-    map: HashMap<ChecksumKey, u32>,
+    map: HashMap<ChecksumKey, Entry>,
     /// Insertion order; the oldest entries are dropped first.
     order: VecDeque<ChecksumKey>,
+    /// Not in the database yet, see [`ChecksumCache::save`].
+    unsaved: Vec<(ChecksumKey, u32)>,
+}
+
+impl Entries {
+    fn remember(&mut self, key: ChecksumKey, crc: u32, saved_at: i64, capacity: usize) {
+        if self.map.insert(key, Entry { crc, saved_at }).is_some() {
+            return;
+        }
+        self.order.push_back(key);
+        while self.order.len() > capacity {
+            if let Some(oldest) = self.order.pop_front() {
+                self.map.remove(&oldest);
+            }
+        }
+    }
 }
 
 pub struct ChecksumCache {
@@ -75,30 +124,87 @@ impl ChecksumCache {
         }
     }
 
+    /// What this replica has in memory.
     pub fn get(&self, key: Option<ChecksumKey>) -> Option<u32> {
         let entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
-        entries.map.get(&key?).copied()
+        entries.map.get(&key?).map(|entry| entry.crc)
     }
 
+    /// Remembers the checksum of a file that was just read.
     pub fn insert(&self, key: Option<ChecksumKey>, crc: u32) {
         let Some(key) = key else { return };
+        let now = util::now();
         let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
-        if entries.map.insert(key, crc).is_some() {
+        if let Some(entry) = entries.map.get(&key)
+            && entry.crc == crc
+            && now - entry.saved_at < CONFIRM_AFTER
+        {
             return;
         }
-        entries.order.push_back(key);
-        while entries.order.len() > self.capacity {
-            if let Some(oldest) = entries.order.pop_front() {
-                entries.map.remove(&oldest);
+        entries.remember(key, crc, now, self.capacity);
+        // Without a database to save to, this many are kept and no more.
+        if entries.unsaved.len() < self.capacity {
+            entries.unsaved.push((key, crc));
+        }
+    }
+
+    /// Like [`get`](Self::get), and asks the database for what is not in
+    /// memory.
+    pub async fn recall(&self, db: &Db, key: Option<ChecksumKey>) -> Option<u32> {
+        let key = key?;
+        if let Some(crc) = self.get(Some(key)) {
+            return Some(crc);
+        }
+        self.load(db, &[key]).await.get(&key).copied()
+    }
+
+    /// The checksums the database has for `keys`, which are then in memory
+    /// as well. If the database cannot be asked, it has none.
+    pub async fn load(&self, db: &Db, keys: &[ChecksumKey]) -> HashMap<ChecksumKey, u32> {
+        if keys.is_empty() {
+            return HashMap::new();
+        }
+        let ids: Vec<String> = keys.iter().map(|key| key.id()).collect();
+        let found = match db.file_checksums(&ids).await {
+            Ok(found) => found,
+            Err(e) => {
+                tracing::warn!(error = %e, "cannot load file checksums");
+                return HashMap::new();
             }
+        };
+        let found: HashMap<ChecksumKey, u32> = found
+            .into_iter()
+            .filter_map(|(id, crc)| Some((ChecksumKey::from_id(&id)?, crc)))
+            .collect();
+        let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        for (key, crc) in &found {
+            if !entries.map.contains_key(key) {
+                entries.remember(*key, *crc, 0, self.capacity);
+            }
+        }
+        found
+    }
+
+    /// Writes what was remembered since the last call to the database. Run
+    /// every few seconds from a background task. What cannot be written is
+    /// given up.
+    pub async fn save(&self, db: &Db) {
+        let unsaved = {
+            let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+            std::mem::take(&mut entries.unsaved)
+        };
+        if unsaved.is_empty() {
+            return;
+        }
+        let rows: Vec<(String, u32)> = unsaved.iter().map(|(key, crc)| (key.id(), *crc)).collect();
+        if let Err(e) = db.save_file_checksums(&rows, util::now()).await {
+            tracing::warn!(error = %e, checksums = rows.len(), "cannot save file checksums");
         }
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use std::time::Duration;
-
     use super::*;
 
     #[test]
@@ -108,6 +214,8 @@ mod tests {
         let t = Some(UNIX_EPOCH + Duration::from_secs(1_798_378_662));
         let later = Some(UNIX_EPOCH + Duration::from_nanos(1_798_378_662_000_000_001));
         let key = ChecksumKey::new("files", &path, 5, t).unwrap();
+        assert_eq!(key.id().len(), 32);
+        assert_eq!(ChecksumKey::from_id(&key.id()), Some(key));
         assert_eq!(ChecksumKey::new("files", &path, 5, t), Some(key));
         assert_ne!(ChecksumKey::new("other", &path, 5, t), Some(key));
         assert_ne!(ChecksumKey::new("files", &other, 5, t), Some(key));
