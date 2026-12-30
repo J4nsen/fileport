@@ -343,11 +343,14 @@ address as a label.
 - **Resuming a ZIP:** the archive is not stored anywhere; a resumed
   download gets the missing part generated again. The files before that
   point are not sent a second time, but their checksums are needed for the
-  end of the archive. Each replica remembers the checksums of files it has
-  put into archives (in memory); what it does not know it reads from storage
-  in the background while the rest is already being sent. Resuming on
-  another replica or after a restart therefore causes read load, but no
-  delay at the start. If the folder changed in the meantime, the two parts
+  end of the archive. The checksums of files that were put into archives
+  are remembered, in memory and in the database, where every replica finds
+  them and where they survive a restart. They are removed from the database
+  seven days after the file last went into an archive. What is not known is
+  read from storage in the background while the rest is already being sent:
+  that causes read load, but no delay at the start. A file counts as
+  unchanged while its size and modification time are. If the folder changed
+  in the meantime, the two parts
   do not fit together: clients that send `If-Range` (browsers) get the new
   archive from the start; with tools that do not (`wget -c`) the result is
   a damaged archive that has to be downloaded again.

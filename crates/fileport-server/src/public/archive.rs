@@ -7,10 +7,11 @@
 //!
 //! Files before the start of a range are not read to be sent, but the
 //! directory at the end of the archive needs the CRC-32 of every file. For
-//! files that are skipped it is taken from the [checksum cache] or computed
-//! in the background while the rest is already on its way.
+//! files that are skipped it is taken from the [remembered checksums], in
+//! memory or in the database, or computed in the background while the rest
+//! is already on its way.
 //!
-//! [checksum cache]: crate::checksums
+//! [remembered checksums]: crate::checksums
 
 use std::io;
 use std::sync::Arc;
@@ -367,9 +368,10 @@ async fn checksum(provider: &dyn StorageProvider, path: &VPath, len: u64) -> io:
     Ok(hasher.finalize())
 }
 
-/// Starts computing the checksums a resumed archive is missing: first that
-/// of the part of a file before the resume position (`prefix`), then those
-/// of the files that were skipped entirely.
+/// Starts getting the checksums a resumed archive is missing: first that of
+/// the part of a file before the resume position (`prefix`), then those of
+/// the files that were skipped entirely. The latter come from the database
+/// where it has them, and are computed otherwise.
 fn spawn_checksums(
     state: AppState,
     provider: Arc<dyn StorageProvider>,
@@ -381,11 +383,19 @@ fn spawn_checksums(
         if let Some((path, len, reply)) = prefix {
             let _ = reply.send(checksum(provider.as_ref(), &path, len).await);
         }
+        let keys: Vec<ChecksumKey> = skipped.iter().filter_map(|file| file.key).collect();
+        let saved = state.checksums.load(&state.db, &keys).await;
         for file in skipped {
-            let result = checksum(provider.as_ref(), &file.path, file.size).await;
-            if let Ok(crc) = result {
-                state.checksums.insert(file.key, crc);
-            }
+            let result = match file.key.and_then(|key| saved.get(&key)) {
+                Some(crc) => Ok(*crc),
+                None => {
+                    let result = checksum(provider.as_ref(), &file.path, file.size).await;
+                    if let Ok(crc) = result {
+                        state.checksums.insert(file.key, crc);
+                    }
+                    result
+                }
+            };
             if tx.send((file.member, result)).is_err() {
                 break;
             }
@@ -458,7 +468,7 @@ async fn write_archive(job: Job, out: DuplexStream) -> anyhow::Result<()> {
             }
             Resume::From(offset) => {
                 let source = provider.open_read(&path, offset).await?;
-                if let Some(crc) = state.checksums.get(key) {
+                if let Some(crc) = state.checksums.recall(&state.db, key).await {
                     if !skipped.is_empty() {
                         let skipped = std::mem::take(&mut skipped);
                         checksums = Some(spawn_checksums(

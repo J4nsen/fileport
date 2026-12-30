@@ -95,7 +95,9 @@ metrics are on a third port that is not routed at all.
   unless it remembers them, without sending anything. Such a request holds
   one of the client's archive slots until it is answered or the client goes
   away, so the read load a visitor can cause is bounded by the same limits
-  as for downloading the archive.
+  as for downloading the archive. The remembered checksums are also kept in
+  the database, as the CRC-32 of a file under a hash of its mount, path,
+  size and modification time; neither paths nor contents are stored.
 
 ### WebDAV (per share)
 

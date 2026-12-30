@@ -46,7 +46,7 @@ pub struct Inner {
     pub downloads: Arc<Concurrency<ClientKey>>,
     pub archives: Arc<Concurrency<ClientKey>>,
     pub uploads: Arc<Concurrency<ClientKey>>,
-    /// Checksums of files recently put into archives, for resumed downloads.
+    /// Checksums of files put into archives, for resumed downloads.
     pub checksums: ChecksumCache,
     /// The ways shares are delivered, see [`crate::delivery`].
     pub deliveries: Vec<Arc<dyn Delivery>>,
@@ -166,6 +166,10 @@ impl AppState {
                 .await
         {
             tracing::warn!(error = %e, "audit log cleanup failed");
+        }
+        let cutoff = now - crate::checksums::RETENTION.as_secs() as i64;
+        if let Err(e) = self.db.delete_file_checksums_before(cutoff).await {
+            tracing::warn!(error = %e, "file checksum cleanup failed");
         }
     }
 }

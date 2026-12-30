@@ -11,7 +11,7 @@ use anyhow::{Context, Result, bail};
 use serde::Serialize;
 use sqlx::any::{AnyPoolOptions, AnyRow};
 use sqlx::migrate::Migrator;
-use sqlx::{AnyPool, Row};
+use sqlx::{AnyPool, AssertSqlSafe, Row};
 
 static MIGRATIONS_SQLITE: Migrator = sqlx::migrate!("./migrations/sqlite");
 static MIGRATIONS_POSTGRES: Migrator = sqlx::migrate!("./migrations/postgres");
@@ -670,4 +670,69 @@ impl Db {
             .await?;
         Ok(result.rows_affected())
     }
+
+    // ---- file checksums ---------------------------------------------------
+    //
+    // See `crate::checksums`. These statements are built at run time, as the
+    // number of their placeholders varies; nothing but placeholders goes
+    // into them.
+
+    /// The stored checksums of the files with the given ids, for those that
+    /// have one.
+    pub async fn file_checksums(&self, ids: &[String]) -> Result<Vec<(String, u32)>> {
+        let mut found = Vec::new();
+        for chunk in ids.chunks(CHECKSUM_BATCH) {
+            let placeholders: Vec<String> = (1..=chunk.len()).map(|n| format!("${n}")).collect();
+            let sql = format!(
+                "SELECT id, crc32 FROM file_checksums WHERE id IN ({})",
+                placeholders.join(", ")
+            );
+            let mut query = sqlx::query(AssertSqlSafe(sql));
+            for id in chunk {
+                query = query.bind(id.as_str());
+            }
+            for row in query.fetch_all(&self.pool).await? {
+                let crc = u32::try_from(row.try_get::<i64, _>("crc32")?)
+                    .context("stored checksum out of range")?;
+                found.push((row.try_get("id")?, crc));
+            }
+        }
+        Ok(found)
+    }
+
+    /// Stores checksums, or confirms the ones already stored.
+    pub async fn save_file_checksums(&self, entries: &[(String, u32)], now: i64) -> Result<()> {
+        // One statement must not name a row twice, and replicas saving the
+        // same files must lock their rows in the same order.
+        let mut entries: Vec<&(String, u32)> = entries.iter().collect();
+        entries.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+        entries.dedup_by(|a, b| a.0 == b.0);
+        for chunk in entries.chunks(CHECKSUM_BATCH) {
+            let rows: Vec<String> = (0..chunk.len())
+                .map(|i| format!("(${}, ${}, $1)", 2 * i + 2, 2 * i + 3))
+                .collect();
+            let sql = format!(
+                "INSERT INTO file_checksums (id, crc32, seen_at) VALUES {} \
+                 ON CONFLICT (id) DO UPDATE SET crc32 = excluded.crc32, seen_at = excluded.seen_at",
+                rows.join(", ")
+            );
+            let mut query = sqlx::query(AssertSqlSafe(sql)).bind(now);
+            for (id, crc) in chunk {
+                query = query.bind(id.as_str()).bind(i64::from(*crc));
+            }
+            query.execute(&self.pool).await?;
+        }
+        Ok(())
+    }
+
+    pub async fn delete_file_checksums_before(&self, cutoff: i64) -> Result<u64> {
+        let result = sqlx::query("DELETE FROM file_checksums WHERE seen_at < $1")
+            .bind(cutoff)
+            .execute(&self.pool)
+            .await?;
+        Ok(result.rows_affected())
+    }
 }
+
+/// Rows per statement when reading or writing file checksums.
+const CHECKSUM_BATCH: usize = 500;
