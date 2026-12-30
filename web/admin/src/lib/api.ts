@@ -101,6 +101,12 @@ export interface AuditEntry {
   detail: string;
 }
 
+/** The ways to sign in that the server offers. */
+export interface LoginMethods {
+  oidc: boolean;
+  password: boolean;
+}
+
 export class ApiError extends Error {
   constructor(
     public status: number,
@@ -153,6 +159,9 @@ const enc = encodeURIComponent;
 
 export const api = {
   me: () => request<Me>("GET", "/api/me"),
+  loginMethods: () => request<LoginMethods>("GET", "/auth/methods"),
+  login: (username: string, password: string) =>
+    request<void>("POST", "/auth/password", { username, password }),
   logout: () => request<void>("POST", "/auth/logout"),
   mounts: () => request<Mount[]>("GET", "/api/mounts"),
   list: (mount: string, path: string) =>

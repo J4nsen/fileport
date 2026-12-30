@@ -20,7 +20,8 @@ dev-data:
 web:
     cd web/admin && npm ci --no-audit --no-fund && npm run build
 
-# Run the server against dev/config.toml (admin UI: http://localhost:8081)
+# Run the server against dev/config.toml (admin UI: http://localhost:8081,
+# also without Dex: dev / development-only)
 run: dev-data
     cargo run -p fileport-server -- --config dev/config.toml
 

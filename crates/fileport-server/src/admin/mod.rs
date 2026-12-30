@@ -1,10 +1,11 @@
-//! The admin listener: OIDC login, the JSON API and the web interface.
+//! The admin listener: login, the JSON API and the web interface.
 //!
 //! Everything under `/api` requires a valid session. State-changing requests
 //! additionally have to pass the CSRF guard.
 
 mod api;
 mod auth;
+pub mod local;
 pub mod oidc;
 mod spa;
 
@@ -16,6 +17,7 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde_json::json;
 
+use crate::db::LoginMethod;
 use crate::security::crypto::{looks_like_token, sha256_hex};
 use crate::state::{AppState, Client};
 use crate::util;
@@ -45,6 +47,8 @@ pub fn router(state: AppState) -> Router {
 
     Router::new()
         .nest("/api", api)
+        .route("/auth/methods", get(auth::methods))
+        .route("/auth/password", post(auth::password))
         .route("/auth/login", get(auth::login))
         .route("/auth/callback", get(auth::callback))
         .route("/auth/logout", post(auth::logout))
@@ -171,8 +175,18 @@ async fn require_session(State(state): State<AppState>, mut req: Request, next: 
         Err(e) => return ApiError::from(e).into_response(),
     };
     let now = util::now();
-    let idle_limit = (state.config.oidc.session_idle_minutes * 60) as i64;
-    if session.expires_at <= now || now - session.last_seen_at >= idle_limit {
+    let idle_limit = state.config.auth.session_idle().as_secs() as i64;
+    // A session lasts no longer than what it was started with: it ends when
+    // its way to log in is removed from the configuration, and for a local
+    // user also when the user is removed or gets another password.
+    let still_valid = match session.method {
+        LoginMethod::Oidc => state.oidc.is_some(),
+        LoginMethod::Local => state
+            .local_users
+            .by_subject(&session.subject)
+            .is_some_and(|user| user.credential == session.credential),
+    };
+    if !still_valid || session.expires_at <= now || now - session.last_seen_at >= idle_limit {
         let _ = state.db.delete_session(&hash).await;
         return ApiError::unauthorized().into_response();
     }

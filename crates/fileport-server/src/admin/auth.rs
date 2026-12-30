@@ -1,16 +1,18 @@
-//! Login, callback and logout.
+//! Login, through the identity provider or with a password, and logout.
 
+use std::net::IpAddr;
 use std::time::Duration;
 
-use axum::Extension;
 use axum::extract::{Query, State};
-use axum::http::{HeaderMap, StatusCode, header};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{Html, IntoResponse, Redirect, Response};
+use axum::{Extension, Json};
 use serde::Deserialize;
+use serde_json::json;
 use subtle::ConstantTimeEq;
 
-use super::{ApiError, login_cookie_name, session_cookie_name};
-use crate::db::Session;
+use super::{ApiError, local, login_cookie_name, session_cookie_name};
+use crate::db::{LoginMethod, Session};
 use crate::security::crypto::{looks_like_token, random_token, sha256_hex};
 use crate::state::{AppState, Client};
 use crate::util;
@@ -18,9 +20,149 @@ use crate::util;
 /// A login has to be completed within this time.
 const LOGIN_TIMEOUT: Duration = Duration::from_secs(600);
 
+/// `GET /auth/methods`: the ways to log in that this server offers, for
+/// the login page.
+pub async fn methods(State(state): State<AppState>) -> Json<serde_json::Value> {
+    Json(json!({
+        "oidc": state.oidc.is_some(),
+        "password": state.local_users.enabled(),
+    }))
+}
+
+/// Who a session is started for.
+struct Login {
+    method: LoginMethod,
+    credential: String,
+    subject: String,
+    name: String,
+    email: String,
+}
+
+/// Starts the session of someone who has just proven who they are, and
+/// returns the cookie that carries it.
+async fn start_session(
+    state: &AppState,
+    login: Login,
+    ip: IpAddr,
+) -> Result<HeaderValue, ApiError> {
+    let now = util::now();
+    let token = random_token();
+    let lifetime = state.config.auth.session_max();
+    let actor = format!("{} ({})", login.name, login.subject);
+    state
+        .db
+        .insert_session(&Session {
+            id_hash: sha256_hex(&token),
+            method: login.method,
+            credential: login.credential,
+            subject: login.subject,
+            name: login.name,
+            email: login.email,
+            created_at: now,
+            last_seen_at: now,
+            expires_at: now + lifetime.as_secs() as i64,
+        })
+        .await?;
+    metrics::counter!("fileport_admin_logins_total").increment(1);
+    state.audit(&actor, "admin.login", None, ip, "").await;
+    Ok(util::set_cookie(
+        session_cookie_name(state),
+        &token,
+        "/",
+        state.admin_secure(),
+        Some(lifetime),
+    ))
+}
+
+#[derive(Deserialize)]
+pub struct PasswordLogin {
+    username: String,
+    password: String,
+}
+
+/// `POST /auth/password`: login of a user from the configuration. Like
+/// every state-changing request it has to pass the CSRF guard, which also
+/// keeps other sites from logging a browser in to an account of theirs.
+pub async fn password(
+    State(state): State<AppState>,
+    Extension(client): Extension<Client>,
+    Json(req): Json<PasswordLogin>,
+) -> Result<Response, ApiError> {
+    if !state.local_users.enabled() {
+        return Err(ApiError::not_found());
+    }
+    // Attempts are counted before the password is looked at and taken back
+    // if it was right, so that a burst of guesses cannot slip through
+    // between check and count. The answer is the same whether the user
+    // exists or not.
+    let limits = &state.config.limits;
+    let attempt = local::attempt_key(&req.username);
+    if !state
+        .login_by_client
+        .try_hit(client.key, limits.login_attempts_per_client)
+    {
+        metrics::counter!("fileport_admin_login_blocked_total").increment(1);
+        return Err(too_many_logins());
+    }
+    if !state
+        .login_by_user
+        .try_hit(attempt.clone(), limits.login_attempts_per_user)
+    {
+        metrics::counter!("fileport_admin_login_blocked_total").increment(1);
+        return Err(too_many_logins());
+    }
+
+    let user = state.local_users.find(&req.username);
+    let hash = state.local_users.hash_to_check(user);
+    let correct = state.passwords.verify(&req.password, hash).await;
+    let Some(user) = user.filter(|_| correct) else {
+        tracing::warn!("password login failed");
+        metrics::counter!("fileport_admin_login_failed_total").increment(1);
+        // What was entered as user name is not recorded unless it is one:
+        // people type passwords into the wrong field.
+        let detail = match user {
+            Some(user) => format!("wrong password for {}", user.subject()),
+            None => "unknown user name".to_owned(),
+        };
+        state
+            .audit("-", "admin.login_failed", None, client.ip, &detail)
+            .await;
+        return Err(ApiError::new(
+            StatusCode::UNAUTHORIZED,
+            "invalid_credentials",
+            "wrong user name or password",
+        ));
+    };
+    state.login_by_client.undo(&client.key);
+    state.login_by_user.undo(&attempt);
+
+    let login = Login {
+        method: LoginMethod::Local,
+        credential: user.credential.clone(),
+        subject: user.subject(),
+        name: user.name.clone(),
+        email: String::new(),
+    };
+    let cookie = start_session(&state, login, client.ip).await?;
+    let mut res = StatusCode::NO_CONTENT.into_response();
+    res.headers_mut().insert(header::SET_COOKIE, cookie);
+    Ok(res)
+}
+
+fn too_many_logins() -> ApiError {
+    ApiError::new(
+        StatusCode::TOO_MANY_REQUESTS,
+        "rate_limited",
+        "too many failed logins, try again later",
+    )
+}
+
 /// `GET /auth/login`: sends the browser to the identity provider.
 pub async fn login(State(state): State<AppState>) -> Result<Response, ApiError> {
-    let (url, oauth_state, flow) = state.oidc.begin().await.map_err(|e| {
+    let Some(oidc) = &state.oidc else {
+        return Err(ApiError::not_found());
+    };
+    let (url, oauth_state, flow) = oidc.begin().await.map_err(|e| {
         tracing::error!(error = %e, "cannot start OIDC login");
         ApiError::new(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -74,6 +216,9 @@ pub async fn callback(
     headers: HeaderMap,
     Extension(client): Extension<Client>,
 ) -> Response {
+    let Some(oidc) = &state.oidc else {
+        return ApiError::not_found().into_response();
+    };
     let denied = |reason: String| {
         let state = state.clone();
         async move {
@@ -111,51 +256,34 @@ pub async fn callback(
         return failure(StatusCode::BAD_REQUEST);
     }
 
-    let identity = match state.oidc.finish(code, flow).await {
+    let identity = match oidc.finish(code, flow).await {
         Ok(identity) => identity,
         Err(e) => {
             denied(format!("{e:#}")).await;
             return failure(StatusCode::UNAUTHORIZED);
         }
     };
-    if !state.oidc.is_allowed(&identity) {
+    if !oidc.is_allowed(&identity) {
         denied(format!("{} is not authorised", identity.subject)).await;
         return failure(StatusCode::FORBIDDEN);
     }
 
-    let token = random_token();
-    let lifetime = Duration::from_secs(state.config.oidc.session_max_hours * 3600);
-    let session = Session {
-        id_hash: sha256_hex(&token),
-        subject: identity.subject.clone(),
-        name: identity.name.clone(),
+    let login = Login {
+        method: LoginMethod::Oidc,
+        credential: String::new(),
+        subject: identity.subject,
+        name: identity.name,
         email: identity.email,
-        created_at: now,
-        last_seen_at: now,
-        expires_at: now + lifetime.as_secs() as i64,
     };
-    if let Err(e) = state.db.insert_session(&session).await {
-        return ApiError::from(e).into_response();
-    }
-    metrics::counter!("fileport_admin_logins_total").increment(1);
-    let actor = format!("{} ({})", identity.name, identity.subject);
-    state
-        .audit(&actor, "admin.login", None, client.ip, "")
-        .await;
+    let cookie = match start_session(&state, login, client.ip).await {
+        Ok(cookie) => cookie,
+        Err(e) => return e.into_response(),
+    };
 
     let secure = state.admin_secure();
     let mut res = Redirect::to("/").into_response();
     let h = res.headers_mut();
-    h.append(
-        header::SET_COOKIE,
-        util::set_cookie(
-            session_cookie_name(&state),
-            &token,
-            "/",
-            secure,
-            Some(lifetime),
-        ),
-    );
+    h.append(header::SET_COOKIE, cookie);
     h.append(
         header::SET_COOKIE,
         util::set_cookie(

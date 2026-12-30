@@ -205,6 +205,18 @@ pub enum PasswordError {
     Internal,
 }
 
+/// Computes the Argon2id hash of a password, as a PHC string. Blocks for a
+/// few dozen milliseconds; requests go through [`PasswordHasherPool`].
+pub fn hash_password(password: &str) -> Result<String, PasswordError> {
+    if password.is_empty() || password.len() > MAX_PASSWORD_LEN {
+        return Err(PasswordError::InvalidLength);
+    }
+    Argon2::default()
+        .hash_password(password.as_bytes())
+        .map(|h| h.to_string())
+        .map_err(|_| PasswordError::Internal)
+}
+
 impl PasswordHasherPool {
     pub fn new(concurrency: usize) -> Self {
         PasswordHasherPool {
@@ -222,14 +234,9 @@ impl PasswordHasherPool {
             .await
             .map_err(|_| PasswordError::Internal)?;
         let password = password.to_owned();
-        tokio::task::spawn_blocking(move || {
-            Argon2::default()
-                .hash_password(password.as_bytes())
-                .map(|h| h.to_string())
-                .map_err(|_| PasswordError::Internal)
-        })
-        .await
-        .map_err(|_| PasswordError::Internal)?
+        tokio::task::spawn_blocking(move || hash_password(&password))
+            .await
+            .map_err(|_| PasswordError::Internal)?
     }
 
     /// Returns whether `password` matches the stored PHC hash string.

@@ -30,6 +30,10 @@ spec:
         {{- end }}
       annotations:
         checksum/config: {{ include (print $.Template.BasePath "/configmap.yaml") . | sha256sum }}
+        {{- if and .Values.auth.local.users (not .Values.secrets.existingSecret) }}
+        # A changed password takes effect when the pods restart.
+        checksum/local-users: {{ include "fileport.localUsers" . | sha256sum }}
+        {{- end }}
         {{- with .Values.podAnnotations }}
         {{- toYaml . | nindent 8 }}
         {{- end }}
@@ -62,11 +66,20 @@ spec:
                 secretKeyRef:
                   name: {{ include "fileport.secretName" . }}
                   key: {{ .Values.secrets.keys.secretKey }}
+            {{- if .Values.oidc.issuer }}
             - name: FILEPORT_OIDC_CLIENT_SECRET
               valueFrom:
                 secretKeyRef:
                   name: {{ include "fileport.secretName" . }}
                   key: {{ .Values.secrets.keys.oidcClientSecret }}
+            {{- end }}
+            {{- if .Values.auth.local.users }}
+            - name: FILEPORT_LOCAL_USERS
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "fileport.secretName" . }}
+                  key: {{ .Values.secrets.keys.localUsers }}
+            {{- end }}
             {{- if not $sqlite }}
             - name: FILEPORT_DATABASE_URL
               valueFrom:

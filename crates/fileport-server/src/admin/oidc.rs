@@ -13,7 +13,7 @@ use openidconnect::{
 use serde_json::Value;
 use tokio::sync::RwLock;
 
-use crate::config::Config;
+use crate::config::OidcConfig;
 use crate::db::OidcFlow;
 
 /// Provider metadata (endpoints and signing keys) is refreshed this often,
@@ -44,7 +44,9 @@ pub struct Oidc {
 }
 
 impl Oidc {
-    pub fn new(config: &Config) -> Oidc {
+    /// `admin_url` is the external base URL of the admin listener, where
+    /// the provider sends the browser back to.
+    pub fn new(config: &OidcConfig, admin_url: &str) -> Oidc {
         let http = reqwest::ClientBuilder::new()
             // Following redirects would open the door to SSRF via the
             // provider's responses.
@@ -53,14 +55,14 @@ impl Oidc {
             .build()
             .expect("HTTP client");
         Oidc {
-            issuer: config.oidc.issuer.clone(),
-            client_id: config.oidc.client_id.clone(),
-            client_secret: config.oidc.client_secret.clone(),
-            redirect_url: format!("{}/auth/callback", config.server.admin_url),
-            scopes: config.oidc.scopes.clone(),
-            groups_claim: config.oidc.groups_claim.clone(),
-            allowed_groups: config.oidc.allowed_groups.clone(),
-            allowed_subjects: config.oidc.allowed_subjects.clone(),
+            issuer: config.issuer.clone(),
+            client_id: config.client_id.clone(),
+            client_secret: config.client_secret.clone(),
+            redirect_url: format!("{admin_url}/auth/callback"),
+            scopes: config.scopes.clone(),
+            groups_claim: config.groups_claim.clone(),
+            allowed_groups: config.allowed_groups.clone(),
+            allowed_subjects: config.allowed_subjects.clone(),
             http,
             metadata: RwLock::new(None),
         }
@@ -253,9 +255,10 @@ fn jwt_payload(jwt: &str) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::Config;
 
     fn oidc(subjects: &[&str], groups: &[&str]) -> Oidc {
-        let mut config = Config::from_toml(
+        let config = Config::from_toml(
             r#"
             [server]
             public_url = "https://share.example.com"
@@ -271,9 +274,10 @@ mod tests {
             |_| None,
         )
         .unwrap();
-        config.oidc.allowed_subjects = subjects.iter().map(|s| s.to_string()).collect();
-        config.oidc.allowed_groups = groups.iter().map(|s| s.to_string()).collect();
-        Oidc::new(&config)
+        let mut oidc = config.oidc.unwrap();
+        oidc.allowed_subjects = subjects.iter().map(|s| s.to_string()).collect();
+        oidc.allowed_groups = groups.iter().map(|s| s.to_string()).collect();
+        Oidc::new(&oidc, &config.server.admin_url)
     }
 
     fn identity(subject: &str, groups: &[&str]) -> Identity {

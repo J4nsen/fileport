@@ -19,8 +19,14 @@ const de = {
   "app.unlimited": "unbegrenzt",
 
   "login.title": "Anmeldung erforderlich",
-  "login.text": "Melde dich über deinen Identity Provider an, um Freigaben zu verwalten.",
+  "login.text": "Melde dich an, um Freigaben zu verwalten.",
   "login.button": "Anmelden",
+  "login.sso": "Über Identity Provider anmelden",
+  "login.or": "oder",
+  "login.username": "Benutzername",
+  "login.password": "Passwort",
+  "login.wrong": "Benutzername oder Passwort ist falsch.",
+  "login.blocked": "Zu viele fehlgeschlagene Anmeldungen. Bitte später erneut versuchen.",
 
   "files.mounts": "Speicherorte",
   "files.noMounts": "Es sind keine Speicherorte konfiguriert.",
@@ -157,8 +163,14 @@ const en: Record<Key, string> = {
   "app.unlimited": "unlimited",
 
   "login.title": "Sign-in required",
-  "login.text": "Sign in through your identity provider to manage shares.",
+  "login.text": "Sign in to manage shares.",
   "login.button": "Sign in",
+  "login.sso": "Sign in through identity provider",
+  "login.or": "or",
+  "login.username": "User name",
+  "login.password": "Password",
+  "login.wrong": "Wrong user name or password.",
+  "login.blocked": "Too many failed sign-ins. Please try again later.",
 
   "files.mounts": "Locations",
   "files.noMounts": "No storage locations are configured.",

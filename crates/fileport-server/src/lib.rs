@@ -3,7 +3,7 @@
 //! The server runs three independent listeners:
 //!
 //! * **public** – what visitors of a share reach ([`public`])
-//! * **admin** – OIDC login, API and web interface ([`admin`])
+//! * **admin** – login, API and web interface ([`admin`])
 //! * **ops** – health probes and metrics ([`ops`])
 //!
 //! They share state but not routes, so the admin functionality can be
@@ -55,6 +55,14 @@ pub async fn run(
     let max_connections = config.limits.max_connections;
 
     let state = AppState::new(config, metrics).await?;
+    for warning in &state.config.warnings {
+        tracing::warn!("configuration: {warning}");
+    }
+    tracing::info!(
+        oidc = state.oidc.is_some(),
+        local_users = state.config.auth.local.users.len(),
+        "login"
+    );
     for mount in state.mounts.iter() {
         tracing::info!(name = %mount.name, kind = %mount.kind, writable = mount.writable, "mount");
     }
