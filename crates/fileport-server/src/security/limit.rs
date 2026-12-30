@@ -124,6 +124,38 @@ impl<K: Hash + Eq> WindowCounter<K> {
         entry.0 = entry.0.saturating_add(1);
     }
 
+    /// Records one event, unless `limit` of them were already recorded in
+    /// the current window. Check and count are one step, so that requests
+    /// arriving together cannot all pass the check first.
+    pub fn try_hit(&self, key: K, limit: u32) -> bool {
+        self.try_hit_at(key, limit, Instant::now())
+    }
+
+    fn try_hit_at(&self, key: K, limit: u32, now: Instant) -> bool {
+        let mut counts = self.counts.lock().unwrap();
+        if counts.len() >= MAX_KEYS {
+            let window = self.window;
+            counts.retain(|_, (_, start)| now.saturating_duration_since(*start) < window);
+        }
+        let entry = counts.entry(key).or_insert((0, now));
+        if now.saturating_duration_since(entry.1) >= self.window {
+            *entry = (0, now);
+        }
+        if entry.0 >= limit {
+            return false;
+        }
+        entry.0 += 1;
+        true
+    }
+
+    /// Takes back one event, for an attempt that was counted before its
+    /// outcome was known and turned out fine.
+    pub fn undo(&self, key: &K) {
+        if let Some(entry) = self.counts.lock().unwrap().get_mut(key) {
+            entry.0 = entry.0.saturating_sub(1);
+        }
+    }
+
     pub fn prune(&self) {
         let now = Instant::now();
         let window = self.window;
@@ -238,6 +270,26 @@ mod tests {
         c.hit_at("a", t0 + Duration::from_secs(11));
         assert_eq!(c.count_at(&"a", t0 + Duration::from_secs(12)), 1);
         assert_eq!(c.count_at(&"b", t0), 0);
+    }
+
+    #[test]
+    fn window_counter_counts_attempts_up_to_a_limit() {
+        let c = WindowCounter::new(Duration::from_secs(10));
+        let t0 = Instant::now();
+        assert!(c.try_hit_at("a", 2, t0));
+        assert!(c.try_hit_at("a", 2, t0));
+        assert!(!c.try_hit_at("a", 2, t0), "the limit is reached");
+        assert_eq!(c.count_at(&"a", t0), 2, "a refused attempt is not counted");
+        assert!(c.try_hit_at("b", 2, t0), "other keys are unaffected");
+        c.undo(&"a");
+        assert!(c.try_hit_at("a", 2, t0));
+        assert!(!c.try_hit_at("a", 2, t0 + Duration::from_secs(9)));
+        assert!(
+            c.try_hit_at("a", 2, t0 + Duration::from_secs(10)),
+            "new window"
+        );
+        c.undo(&"never seen");
+        assert_eq!(c.count_at(&"never seen", t0), 0);
     }
 
     #[test]

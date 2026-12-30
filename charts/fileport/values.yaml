@@ -1,7 +1,7 @@
 # fileport exposes two separate HTTP endpoints:
 #
 #   public  share links - meant to be reachable from the internet
-#   admin   the UI and API for creating shares - protected by OIDC login
+#   admin   the UI and API for creating shares - protected by a login
 #
 # Each has its own Service and its own Ingress / HTTPRoute, so that they can
 # live on different hostnames, ingress classes or gateways.
@@ -102,12 +102,40 @@ config:
     webdav:
       enabled: true
 
+# Administrators log in through an OpenID Connect provider (`oidc`), with
+# user name and password (`auth.local.users`), or either. At least one of
+# the two has to be configured.
+auth:
+  # A session ends after this time without activity, and after this time
+  # in any case.
+  sessionIdleMinutes: 120
+  sessionMaxHours: 12
+  local:
+    # Users that log in with a password. They have no second factor, which
+    # an identity provider can add: prefer OIDC where you have one, and
+    # keep the admin host off the open internet otherwise.
+    #
+    # Create a password hash with
+    #
+    #   docker run --rm -it ghcr.io/j4nsen/fileport hash-password
+    #
+    # If the chart creates the Secret, the hash goes here as passwordHash.
+    # With secrets.existingSecret it belongs into that Secret instead, under
+    # the key secrets.keys.localUsers, as one line `username:hash` per user;
+    # restart the pods after changing it there.
+    users: []
+    # - username: jan         # letters, digits and . _ - @
+    #   name: Jan             # optional, shown in the interface and audit log
+    #   passwordHash: "$argon2id$v=19$m=19456,t=2,p=1$..."
+
 oidc:
-  # Issuer URL of the OpenID Connect provider (required), e.g.
+  # Issuer URL of the OpenID Connect provider, e.g.
   # https://auth.example.com. Register the redirect URI
-  # https://<admin.host>/auth/callback there.
+  # https://<admin.host>/auth/callback there. Leave it empty to offer only
+  # the login with user name and password.
   issuer: ""
-  # Client ID (required). The client secret comes from the Secret below.
+  # Client ID (required with an issuer). The client secret comes from the
+  # Secret below.
   clientId: ""
   scopes: [openid, profile, email, groups]
   groupsClaim: groups
@@ -116,8 +144,6 @@ oidc:
   # the provider authenticates is an administrator.
   allowedGroups: []
   allowedSubjects: []
-  sessionIdleMinutes: 120
-  sessionMaxHours: 12
 
 secrets:
   # Name of an existing Secret (recommended, required with GitOps tools that
@@ -128,11 +154,16 @@ secrets:
   #     --from-literal=secret-key="$(openssl rand -base64 48)" \
   #     --from-literal=oidc-client-secret='...' \
   #     --from-literal=database-url='postgres://user:pass@host/db'  # postgres only
+  #
+  # and, with auth.local.users, their password hashes:
+  #
+  #     --from-literal=local-users='jan:$argon2id$v=19$...'
   existingSecret: ""
   keys:
     secretKey: secret-key
     oidcClientSecret: oidc-client-secret
     databaseUrl: database-url
+    localUsers: local-users
   # Used only when existingSecret is empty: the chart then creates a Secret.
   # secretKey signs the cookies of the public endpoint and encrypts the
   # stored share links (at least 32 characters); if empty, a random one is

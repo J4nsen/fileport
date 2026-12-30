@@ -10,7 +10,7 @@ use axum::Router;
 use axum::body::Body;
 use axum::http::{HeaderMap, Method, Request, StatusCode, header};
 use fileport_server::config::Config;
-use fileport_server::db::{Session, Share, ShareKind};
+use fileport_server::db::{LoginMethod, Session, Share, ShareKind};
 use fileport_server::security::crypto::{random_token, sha256_hex};
 use fileport_server::state::{AppState, PeerAddr};
 use fileport_server::util::now;
@@ -21,6 +21,18 @@ use tower::ServiceExt;
 
 pub const ADMIN_URL: &str = "https://admin.test";
 pub const PUBLIC_URL: &str = "https://share.test";
+
+/// The local user of [`TestApp::with_local_user`] and their password.
+pub const LOCAL_USER: &str = "ada";
+pub const LOCAL_PASSWORD: &str = "correct horse battery";
+const LOCAL_PASSWORD_HASH: &str = "$argon2id$v=19$m=19456,t=2,p=1$4fYRFBjy1/9B6WytdepKKA$cG4kbrAfud376/wXHEe3aDDv5H5UthOL9iCoYws4C2Q";
+const OIDC: &str = r#"
+    [oidc]
+    issuer = "http://127.0.0.1:9"
+    client_id = "fileport"
+    client_secret = "secret"
+    allowed_groups = ["admins"]
+"#;
 
 pub struct TestApp {
     pub state: AppState,
@@ -155,15 +167,30 @@ impl TestApp {
     /// `limits` is the body of the `[limits]` table, `extra` further
     /// sections of the configuration.
     pub async fn with_config(limits: &str, extra: &str) -> TestApp {
-        Self::build(limits, extra, None).await
+        Self::build(limits, extra, OIDC, None).await
     }
 
     /// With the metrics endpoint switched on.
     pub async fn with_metrics(metrics: PrometheusHandle) -> TestApp {
-        Self::build("", "", Some(metrics)).await
+        Self::build("", "", OIDC, Some(metrics)).await
     }
 
-    async fn build(limits: &str, extra: &str, metrics: Option<PrometheusHandle>) -> TestApp {
+    /// With a user that logs in with [`LOCAL_USER`] and [`LOCAL_PASSWORD`],
+    /// besides the identity provider or, without `oidc`, instead of it.
+    pub async fn with_local_user(limits: &str, oidc: bool) -> TestApp {
+        let user = format!(
+            "[[auth.local.users]]\nusername = \"{LOCAL_USER}\"\nname = \"Ada Admin\"\n\
+             password_hash = \"{LOCAL_PASSWORD_HASH}\""
+        );
+        Self::build(limits, &user, if oidc { OIDC } else { "" }, None).await
+    }
+
+    async fn build(
+        limits: &str,
+        extra: &str,
+        oidc: &str,
+        metrics: Option<PrometheusHandle>,
+    ) -> TestApp {
         let dir = TempDir::new().unwrap();
         let root = dir.path().join("files");
         fs::create_dir_all(root.join("docs/deep")).unwrap();
@@ -191,11 +218,7 @@ impl TestApp {
             [database]
             url = "{database}"
             max_connections = 4
-            [oidc]
-            issuer = "http://127.0.0.1:9"
-            client_id = "fileport"
-            client_secret = "secret"
-            allowed_groups = ["admins"]
+            {oidc}
             [limits]
             {limits}
             [[mounts]]
@@ -303,20 +326,43 @@ impl TestApp {
     }
 
     pub async fn session(&self, created_at: i64, last_seen_at: i64, expires_at: i64) -> String {
+        self.insert_session(Session {
+            id_hash: String::new(),
+            method: LoginMethod::Oidc,
+            credential: String::new(),
+            subject: "user-1".into(),
+            name: "Ada Admin".into(),
+            email: "ada@example.com".into(),
+            created_at,
+            last_seen_at,
+            expires_at,
+        })
+        .await
+    }
+
+    /// A fresh session as a password login of `subject` would have started
+    /// it, with `credential` identifying the password.
+    pub async fn local_session(&self, subject: &str, credential: &str) -> String {
+        self.insert_session(Session {
+            id_hash: String::new(),
+            method: LoginMethod::Local,
+            credential: credential.into(),
+            subject: subject.into(),
+            name: "Ada Admin".into(),
+            email: String::new(),
+            created_at: now(),
+            last_seen_at: now(),
+            expires_at: now() + 3600,
+        })
+        .await
+    }
+
+    /// Stores the session under a new token and returns the cookie header
+    /// value.
+    async fn insert_session(&self, mut session: Session) -> String {
         let token = random_token();
-        self.state
-            .db
-            .insert_session(&Session {
-                id_hash: sha256_hex(&token),
-                subject: "user-1".into(),
-                name: "Ada Admin".into(),
-                email: "ada@example.com".into(),
-                created_at,
-                last_seen_at,
-                expires_at,
-            })
-            .await
-            .unwrap();
+        session.id_hash = sha256_hex(&token);
+        self.state.db.insert_session(&session).await.unwrap();
         format!("__Host-fileport_session={token}")
     }
 }

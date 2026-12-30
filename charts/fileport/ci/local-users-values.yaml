@@ -1,0 +1,23 @@
+# Test values: login with user name and password only, no identity provider.
+public:
+  host: share.example.com
+  ingress:
+    enabled: true
+admin:
+  host: files-admin.example.com
+  ingress:
+    enabled: true
+auth:
+  sessionIdleMinutes: 30
+  local:
+    users:
+      - username: jan
+        name: Jan
+        passwordHash: "$argon2id$v=19$m=19456,t=2,p=1$4fYRFBjy1/9B6WytdepKKA$cG4kbrAfud376/wXHEe3aDDv5H5UthOL9iCoYws4C2Q"
+      - username: ops@example.com
+        passwordHash: "$argon2id$v=19$m=19456,t=2,p=1$4fYRFBjy1/9B6WytdepKKA$cG4kbrAfud376/wXHEe3aDDv5H5UthOL9iCoYws4C2Q"
+mounts:
+  - name: media
+    volume:
+      persistentVolumeClaim:
+        claimName: media

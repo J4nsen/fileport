@@ -140,11 +140,26 @@ without it answers there like a link that does not exist.
 ### Administration
 
 - Login uses OpenID Connect (authorization code flow with PKCE, state and
-  nonce; the ID token's signature, issuer, audience and expiry are verified).
-  There is no local password and no mode without authentication.
+  nonce; the ID token's signature, issuer, audience and expiry are verified),
+  user name and password, or either, depending on the configuration. There
+  is no mode without authentication.
+- Users with a password exist only in the configuration, with an Argon2id
+  hash of the password. They cannot be created or changed through the web
+  interface, so a compromised administrator account can neither add accounts
+  nor lock others out. fileport has no second factor of its own; an identity
+  provider can add one.
+- Wrong passwords are limited per client address and per user name. An
+  attempt is counted before the password is checked, so that simultaneous
+  guesses cannot outrun the limit. A wrong password and a user that does
+  not exist get the same answer, after the same amount of work (for hashes
+  with the parameters `fileport hash-password` uses). Failed logins are
+  written to the audit log, without what was entered as user name unless it
+  names a user.
 - Sessions are random identifiers in a `__Host-` cookie (`Secure`,
   `HttpOnly`, `SameSite=Lax`); the database stores only their hash. They end
-  after 2 hours of inactivity or 12 hours in total (configurable).
+  after 2 hours of inactivity or 12 hours in total (configurable), and when
+  what they were started with is removed from the configuration: the
+  identity provider, the user, or the password the user had at that time.
 - State-changing requests must come from the admin origin (`Origin` /
   `Sec-Fetch-Site` are checked) and carry a custom header, which browsers do
   not send across origins without permission. The login flow is bound to the
@@ -191,7 +206,13 @@ configured proxy network.
 - **Prefer expiry dates and download limits** over indefinite links.
 - **Keep the admin hostname off the open internet** where you can, or put a
   second factor in front of it (for example Authelia forward-auth on the
-  admin Ingress in addition to the OIDC login).
+  admin Ingress in addition to the OIDC login). This matters most with
+  users that log in with a password: nothing but that password stands
+  between the internet and the admin interface.
+- **Prefer an identity provider over local passwords** where you have one,
+  and give local users long, unique passwords. Keep their hashes in a
+  Secret rather than in a values file under version control: a hash cannot
+  be used to log in, but it can be attacked offline.
 - **Protect the secret key and the database, and keep them apart.** The key
   signs password cookies and encrypts the stored share links; the database
   contains those encrypted links, password hashes and the audit log. Do not
@@ -207,7 +228,13 @@ configured proxy network.
 
 - Rate and concurrency limits are kept in memory per replica. With several
   replicas the effective limits are multiplied by the replica count, and they
-  reset on restart.
+  reset on restart. That includes the limits for wrong passwords.
+- Whoever can reach the admin login from enough addresses can keep a local
+  user from logging in, by using up the attempts for that user name
+  (`login_attempts_per_user`). Users of the identity provider are not
+  affected.
+- A changed or removed local user takes effect when fileport is restarted
+  with the new configuration, not before.
 - A folder share exposes the folder as it is at the time of the visit,
   including files added after the share was created.
 - Anyone holding a link can pass it on; fileport cannot tell recipients

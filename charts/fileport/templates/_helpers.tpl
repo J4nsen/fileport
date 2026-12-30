@@ -51,18 +51,46 @@ app.kubernetes.io/managed-by: {{ .Release.Service }}
 {{- default (printf "%s-data" (include "fileport.fullname" .)) .Values.database.sqlite.persistence.existingClaim }}
 {{- end }}
 
+{{/* What FILEPORT_LOCAL_USERS is set to: one `username:hash` per line. */}}
+{{- define "fileport.localUsers" -}}
+{{- range $i, $user := .Values.auth.local.users }}
+{{- if $i }}{{ "\n" }}{{ end }}
+{{- $user.username }}:{{ $user.passwordHash }}
+{{- end }}
+{{- end }}
+
 {{/* Fails the rendering on configurations that cannot work. */}}
 {{- define "fileport.validate" -}}
 {{- if not .Values.public.host }}{{ fail "public.host is required (hostname of the share links)" }}{{ end }}
 {{- if not .Values.admin.host }}{{ fail "admin.host is required (hostname of the admin UI)" }}{{ end }}
 {{- if eq .Values.public.host .Values.admin.host }}{{ fail "public.host and admin.host must be different hostnames" }}{{ end }}
-{{- if not .Values.oidc.issuer }}{{ fail "oidc.issuer is required" }}{{ end }}
-{{- if not .Values.oidc.clientId }}{{ fail "oidc.clientId is required" }}{{ end }}
+{{- if not (or .Values.oidc.issuer .Values.auth.local.users) }}
+{{- fail "no way to log in: set oidc.issuer or add users under auth.local.users" }}
+{{- end }}
+{{- if and .Values.oidc.issuer (not .Values.oidc.clientId) }}{{ fail "oidc.clientId is required" }}{{ end }}
+{{- $users := dict }}
+{{- range .Values.auth.local.users }}
+{{- $username := toString .username | lower }}
+{{- if not (regexMatch "^[a-z0-9._@-]{1,64}$" $username) }}
+{{- fail (printf "auth.local.users: invalid username %q (letters, digits and . _ - @, at most 64 characters)" (toString .username)) }}
+{{- end }}
+{{- if hasKey $users $username }}{{ fail (printf "auth.local.users: duplicate username %q" $username) }}{{ end }}
+{{- $_ := set $users $username true }}
+{{- if $.Values.secrets.existingSecret }}
+{{- if .passwordHash }}
+{{- fail (printf "auth.local.users: with secrets.existingSecret the hash of %q belongs into that Secret, not into the values" $username) }}
+{{- end }}
+{{- else if not (hasPrefix "$argon2id$" (toString .passwordHash)) }}
+{{- fail (printf "auth.local.users: %q needs a passwordHash created with `fileport hash-password`" $username) }}
+{{- end }}
+{{- end }}
 {{- if and (eq .Values.database.type "sqlite") (gt (int .Values.replicaCount) 1) }}
 {{- fail "replicaCount > 1 requires database.type=postgres (SQLite supports a single replica)" }}
 {{- end }}
 {{- if not .Values.secrets.existingSecret }}
-{{- if not .Values.secrets.oidcClientSecret }}{{ fail "set secrets.existingSecret or secrets.oidcClientSecret" }}{{ end }}
+{{- if and .Values.oidc.issuer (not .Values.secrets.oidcClientSecret) }}
+{{- fail "set secrets.existingSecret or secrets.oidcClientSecret" }}
+{{- end }}
 {{- if and (eq .Values.database.type "postgres") (not .Values.secrets.databaseUrl) }}
 {{- fail "database.type=postgres needs secrets.existingSecret or secrets.databaseUrl" }}
 {{- end }}

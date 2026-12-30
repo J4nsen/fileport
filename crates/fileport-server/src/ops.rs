@@ -117,6 +117,10 @@ fn describe() {
         "fileport_admin_login_failed_total",
         "Sign-ins of administrators that failed or were not permitted."
     );
+    describe_counter!(
+        "fileport_admin_login_blocked_total",
+        "Sign-ins with a password refused because there were too many failed ones."
+    );
 
     metrics_process::Collector::default().describe();
 
@@ -131,6 +135,7 @@ fn describe() {
         "fileport_unlock_blocked_total",
         "fileport_admin_logins_total",
         "fileport_admin_login_failed_total",
+        "fileport_admin_login_blocked_total",
     ] {
         metrics::counter!(name).increment(0);
     }

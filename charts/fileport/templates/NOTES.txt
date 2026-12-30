@@ -3,17 +3,30 @@ fileport {{ .Chart.AppVersion }} is installed.
   Share links:  {{ include "fileport.publicUrl" . }}
   Admin UI:     {{ include "fileport.adminUrl" . }}
 
+{{- if .Values.oidc.issuer }}
+
 Register this redirect URI at your OpenID Connect provider:
 
   {{ include "fileport.adminUrl" . }}/auth/callback
+{{- end }}
 {{ if not .Values.mounts }}
 No mounts are configured yet, so there is nothing to share. Add volumes
 under `mounts` in your values.
 {{- end }}
-{{- if not (or .Values.oidc.allowedGroups .Values.oidc.allowedSubjects) }}
+{{- if and .Values.oidc.issuer (not (or .Values.oidc.allowedGroups .Values.oidc.allowedSubjects)) }}
 
 WARNING: neither oidc.allowedGroups nor oidc.allowedSubjects is set. Every
 user your identity provider authenticates can create shares.
+{{- end }}
+{{- if .Values.auth.local.users }}
+
+NOTE: {{ len .Values.auth.local.users }} user(s) log in with user name and password, without a
+second factor. Keep {{ .Values.admin.host }} off the open internet where
+you can.
+{{- if .Values.secrets.existingSecret }} Their password hashes are read from the key
+"{{ .Values.secrets.keys.localUsers }}" of the Secret {{ .Values.secrets.existingSecret }}; restart the
+pods after changing them.
+{{- end }}
 {{- end }}
 {{- if not .Values.config.trustedProxies }}
 

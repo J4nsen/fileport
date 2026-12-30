@@ -10,6 +10,7 @@ use fileport_core::{Mounts, Registry};
 use metrics_exporter_prometheus::PrometheusHandle;
 
 use crate::access::Sessions;
+use crate::admin::local::LocalUsers;
 use crate::admin::oidc::Oidc;
 use crate::checksums::ChecksumCache;
 use crate::config::Config;
@@ -39,7 +40,13 @@ pub struct Inner {
     pub signer: Signer,
     pub vault: TokenVault,
     pub passwords: PasswordHasherPool,
-    pub oidc: Oidc,
+    /// Login through the identity provider, if one is configured.
+    pub oidc: Option<Oidc>,
+    /// Users that log in with a password.
+    pub local_users: LocalUsers,
+    /// Login attempts with a password, per client and per user name.
+    pub login_by_client: WindowCounter<ClientKey>,
+    pub login_by_user: WindowCounter<String>,
     pub requests: RateLimiter<ClientKey>,
     pub unlock_by_client: WindowCounter<(String, ClientKey)>,
     pub unlock_by_share: WindowCounter<String>,
@@ -79,6 +86,7 @@ impl AppState {
         let db = Db::connect(&config.database.url, config.database.max_connections).await?;
         let l = &config.limits;
         let window = Duration::from_secs(l.unlock_window_seconds);
+        let login_window = Duration::from_secs(l.login_window_seconds);
         let asset_version = sha256_hex(&format!(
             "{}{}{}",
             crate::public::assets::CSS,
@@ -90,7 +98,13 @@ impl AppState {
             signer: Signer::new(&config.server.secret_key),
             vault: TokenVault::new(&config.server.secret_key),
             passwords: PasswordHasherPool::new(l.password_hash_concurrency),
-            oidc: Oidc::new(&config),
+            oidc: config
+                .oidc
+                .as_ref()
+                .map(|oidc| Oidc::new(oidc, &config.server.admin_url)),
+            local_users: LocalUsers::new(&config.auth.local),
+            login_by_client: WindowCounter::new(login_window),
+            login_by_user: WindowCounter::new(login_window),
             requests: RateLimiter::new(l.requests_per_second, l.requests_burst),
             unlock_by_client: WindowCounter::new(window),
             unlock_by_share: WindowCounter::new(window),
@@ -149,9 +163,11 @@ impl AppState {
         self.requests.prune();
         self.unlock_by_client.prune();
         self.unlock_by_share.prune();
+        self.login_by_client.prune();
+        self.login_by_user.prune();
         self.sessions.prune();
         let now = crate::util::now();
-        let idle_cutoff = now - (self.config.oidc.session_idle_minutes * 60) as i64;
+        let idle_cutoff = now - self.config.auth.session_idle().as_secs() as i64;
         if let Err(e) = self.db.delete_stale_sessions(now, idle_cutoff).await {
             tracing::warn!(error = %e, "session cleanup failed");
         }

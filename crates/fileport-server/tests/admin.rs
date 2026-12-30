@@ -3,7 +3,7 @@
 mod common;
 
 use axum::http::{Method, StatusCode};
-use common::{ADMIN_URL, PUBLIC_URL, TestApp, get, req};
+use common::{ADMIN_URL, LOCAL_PASSWORD, LOCAL_USER, PUBLIC_URL, Req, TestApp, get, req};
 use fileport_server::db::ShareKind;
 use fileport_server::security::crypto::{TokenVault, random_token};
 use fileport_server::util::now;
@@ -735,6 +735,198 @@ async fn login_flow_is_bound_to_the_browser() {
         .send(&app.admin)
         .await;
     assert_eq!(res.status, StatusCode::BAD_REQUEST);
+}
+
+fn log_in(username: &str, password: &str) -> Req {
+    req(Method::POST, "/auth/password").json(json!({ "username": username, "password": password }))
+}
+
+#[tokio::test]
+async fn password_login() {
+    let app = TestApp::with_local_user("", true).await;
+    let methods = get("/auth/methods").send(&app.admin).await;
+    assert_eq!(methods.json(), json!({ "oidc": true, "password": true }));
+
+    // Like every state change, a login must come from the admin interface.
+    let foreign = req(Method::POST, "/auth/password")
+        .header("content-type", "application/json")
+        .header("origin", "https://evil.test")
+        .header("x-fileport-csrf", "1")
+        .body(json!({ "username": LOCAL_USER, "password": LOCAL_PASSWORD }).to_string())
+        .send(&app.admin)
+        .await;
+    assert_eq!(foreign.status, StatusCode::FORBIDDEN);
+    assert!(foreign.cookies().is_empty());
+
+    // A wrong password and a user that does not exist look the same.
+    let wrong = log_in(LOCAL_USER, "wrong horse battery")
+        .send(&app.admin)
+        .await;
+    let unknown = log_in("nobody", LOCAL_PASSWORD).send(&app.admin).await;
+    for res in [&wrong, &unknown] {
+        assert_eq!(res.status, StatusCode::UNAUTHORIZED);
+        assert_eq!(res.json()["error"], "invalid_credentials");
+        assert!(res.cookies().is_empty());
+    }
+    assert_eq!(wrong.text(), unknown.text());
+    assert_eq!(
+        log_in(LOCAL_USER, "").send(&app.admin).await.status,
+        StatusCode::UNAUTHORIZED
+    );
+
+    // Upper and lower case of the user name do not matter.
+    let res = log_in("ADA", LOCAL_PASSWORD).send(&app.admin).await;
+    assert_eq!(res.status, StatusCode::NO_CONTENT);
+    let cookie = res.cookies();
+    assert!(cookie.starts_with("__Host-fileport_session="), "{cookie}");
+    let set_cookie = res.header("set-cookie");
+    assert!(set_cookie.contains("HttpOnly") && set_cookie.contains("Secure"));
+    assert!(!res.text().contains("argon2"));
+
+    let me = get("/api/me").cookie(&cookie).send(&app.admin).await;
+    assert_eq!(me.status, StatusCode::OK);
+    assert_eq!(me.json()["subject"], "local:ada");
+    assert_eq!(me.json()["name"], "Ada Admin");
+
+    let audit = get("/api/audit").cookie(&cookie).send(&app.admin).await;
+    let entries = audit.json();
+    let entries = entries.as_array().unwrap();
+    let details = |action: &str| -> Vec<(String, String)> {
+        entries
+            .iter()
+            .filter(|e| e["action"] == action)
+            .map(|e| {
+                let text = |key: &str| e[key].as_str().unwrap().to_owned();
+                (text("actor"), text("detail"))
+            })
+            .collect()
+    };
+    assert_eq!(
+        details("admin.login"),
+        [("Ada Admin (local:ada)".to_owned(), String::new())]
+    );
+    let failed = details("admin.login_failed");
+    assert_eq!(failed.len(), 3);
+    assert!(failed.contains(&("-".into(), "wrong password for local:ada".into())));
+    // What was typed into the user name field is not recorded.
+    assert!(failed.contains(&("-".into(), "unknown user name".into())));
+    assert!(!audit.text().contains("nobody"));
+
+    let out = req(Method::POST, "/auth/logout")
+        .json(json!({}))
+        .cookie(&cookie)
+        .send(&app.admin)
+        .await;
+    assert_eq!(out.status, StatusCode::NO_CONTENT);
+    assert_eq!(
+        get("/api/me").cookie(&cookie).send(&app.admin).await.status,
+        StatusCode::UNAUTHORIZED
+    );
+}
+
+#[tokio::test]
+async fn password_logins_are_limited() {
+    let limits = "login_attempts_per_client = 3\nlogin_attempts_per_user = 5";
+    let app = TestApp::with_local_user(limits, true).await;
+    let from = |n: u8, password: &'static str| {
+        let router = app.admin.clone();
+        async move {
+            log_in(LOCAL_USER, password)
+                .peer(&format!("203.0.113.{n}:4000"))
+                .send(&router)
+                .await
+                .status
+        }
+    };
+
+    // Logins that succeed are not counted.
+    for _ in 0..4 {
+        assert_eq!(from(1, LOCAL_PASSWORD).await, StatusCode::NO_CONTENT);
+    }
+    // After three wrong passwords the address is refused, also with the
+    // right one. Other addresses are not affected.
+    for _ in 0..3 {
+        assert_eq!(from(1, "wrong").await, StatusCode::UNAUTHORIZED);
+    }
+    assert_eq!(from(1, LOCAL_PASSWORD).await, StatusCode::TOO_MANY_REQUESTS);
+    let other_user = log_in("someone-else", "wrong")
+        .peer("203.0.113.1:4000")
+        .send(&app.admin)
+        .await;
+    assert_eq!(other_user.status, StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(other_user.json()["error"], "rate_limited");
+    assert_eq!(from(2, LOCAL_PASSWORD).await, StatusCode::NO_CONTENT);
+
+    // Guesses spread over many addresses are limited per user name.
+    assert_eq!(from(2, "wrong").await, StatusCode::UNAUTHORIZED);
+    assert_eq!(from(3, "wrong").await, StatusCode::UNAUTHORIZED);
+    assert_eq!(from(4, LOCAL_PASSWORD).await, StatusCode::TOO_MANY_REQUESTS);
+    // Refused attempts are not recorded as failed ones.
+    let cookie = app.login().await;
+    let audit = get("/api/audit").cookie(&cookie).send(&app.admin).await;
+    let failed = audit
+        .json()
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|e| e["action"] == "admin.login_failed")
+        .count();
+    assert_eq!(failed, 5);
+}
+
+#[tokio::test]
+async fn sessions_end_with_what_they_were_started_with() {
+    let app = TestApp::with_local_user("", false).await;
+    let methods = get("/auth/methods").send(&app.admin).await;
+    assert_eq!(methods.json(), json!({ "oidc": false, "password": true }));
+    assert_eq!(
+        get("/auth/login").send(&app.admin).await.status,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        get("/auth/callback?code=abc&state=xyz")
+            .cookie("__Host-fileport_login=xyz")
+            .send(&app.admin)
+            .await
+            .status,
+        StatusCode::NOT_FOUND
+    );
+    let status = |cookie: String| {
+        let router = app.admin.clone();
+        async move { get("/api/me").cookie(&cookie).send(&router).await.status }
+    };
+
+    let res = log_in(LOCAL_USER, LOCAL_PASSWORD).send(&app.admin).await;
+    assert_eq!(res.status, StatusCode::NO_CONTENT);
+    assert_eq!(status(res.cookies()).await, StatusCode::OK);
+
+    let credential = app
+        .state
+        .local_users
+        .find(LOCAL_USER)
+        .unwrap()
+        .credential
+        .clone();
+    let current = app.local_session("local:ada", &credential).await;
+    assert_eq!(status(current).await, StatusCode::OK);
+    // Started with a password that has been changed since.
+    let outdated = app.local_session("local:ada", "another-fingerprint").await;
+    assert_eq!(status(outdated).await, StatusCode::UNAUTHORIZED);
+    // Of a user that was removed from the configuration.
+    let removed = app.local_session("local:bob", &credential).await;
+    assert_eq!(status(removed).await, StatusCode::UNAUTHORIZED);
+    // From the identity provider, which is no longer configured. Its
+    // subjects are never taken for local users either.
+    assert_eq!(status(app.login().await).await, StatusCode::UNAUTHORIZED);
+
+    // Without local users there is no password login.
+    let app = TestApp::new().await;
+    let methods = get("/auth/methods").send(&app.admin).await;
+    assert_eq!(methods.json(), json!({ "oidc": true, "password": false }));
+    let res = log_in(LOCAL_USER, LOCAL_PASSWORD).send(&app.admin).await;
+    assert_eq!(res.status, StatusCode::NOT_FOUND);
+    let stray = app.local_session("local:ada", &credential).await;
+    assert_eq!(status(stray).await, StatusCode::UNAUTHORIZED);
 }
 
 #[tokio::test]

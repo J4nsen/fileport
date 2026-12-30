@@ -19,8 +19,9 @@ delete your files, and it does not need to own your storage.
 - **Password, expiry date, download limit** per share; links can be revoked
   or replaced at any time.
 - **Two separate endpoints.** Share links and the admin interface are served
-  on different ports and hostnames. The admin side requires an OpenID Connect
-  login (Authelia, Keycloak, Dex, ...).
+  on different ports and hostnames. The admin side requires a login:
+  through OpenID Connect (Authelia, Keycloak, Dex, ...), with user name and
+  password for users listed in the configuration, or either.
 - **WebDAV (per share, read-only).** A share can also be offered as a
   network folder, for example to mirror a large folder with `rclone sync`.
   The share page then tells recipients how.
@@ -38,7 +39,7 @@ One binary, three listeners:
 | Listener | Port | Serves | Expose to |
 |---|---|---|---|
 | public | 8080 | share pages, downloads, ZIP, uploads, WebDAV if enabled | the internet |
-| admin | 8081 | OIDC login, admin API, admin UI | administrators (optionally behind a forward-auth proxy) |
+| admin | 8081 | login, admin API, admin UI | administrators (optionally behind a forward-auth proxy) |
 | ops | 9090 | `/healthz`, `/readyz`, `/metrics` | the cluster only |
 
 The public listener contains no admin routes at all: the separation is made
@@ -70,7 +71,9 @@ available as Kubernetes volumes (PVC, NFS, hostPath, ...).
 
 1. Register a client at your identity provider with the redirect URI
    `https://<admin host>/auth/callback` (authorization code flow, PKCE S256,
-   client authentication `client_secret_basic`).
+   client authentication `client_secret_basic`). Without an identity
+   provider, see [Login with user name and password](#login-with-user-name-and-password)
+   and leave out everything about OIDC below.
 
 2. Create the secret:
 
@@ -158,7 +161,8 @@ image: `helm install fileport oci://ghcr.io/j4nsen/charts/fileport --version
   and concurrency limits are then counted per replica.
 - **Who is an administrator:** everyone who can log in. Restrict that with
   `oidc.allowedGroups` and/or `oidc.allowedSubjects`; without either, every
-  account at your identity provider can create shares.
+  account at your identity provider can create shares. Users under
+  `auth.local.users` are administrators as well.
 - **Mounts are configuration, not data:** which directories can be shared is
   decided by the deployment. Nobody can add a path through the web interface.
 - `networkPolicy.enabled`, `metrics.serviceMonitor.enabled`,
@@ -194,6 +198,51 @@ admin hostname, add the corresponding annotations under
 `admin.ingress.annotations`. Never put forward-auth in front of the public
 hostname: share links are meant to work without an account.
 
+### Login with user name and password
+
+For installations without an identity provider, or as a second way in,
+fileport can check passwords itself. The users are part of the
+configuration: there is no sign-up, no user management in the web interface
+and no way to change a password there. An identity provider remains the
+better choice where one exists, because it can ask for a second factor and
+fileport cannot.
+
+Create the hash of a password (at least 12 characters; it is asked for
+twice and not shown):
+
+```sh
+docker run --rm -it ghcr.io/j4nsen/fileport hash-password
+# or from a script: printf '%s' "$PASSWORD" | fileport hash-password
+```
+
+and list the user in your values:
+
+```yaml
+auth:
+  local:
+    users:
+      - username: jan          # letters, digits and . _ - @
+        name: Jan              # optional
+        passwordHash: "$argon2id$v=19$m=19456,t=2,p=1$..."
+```
+
+With `secrets.existingSecret`, leave `passwordHash` out and put the hashes
+into that Secret instead, one `username:hash` per line under the key
+`local-users`:
+
+```sh
+kubectl -n fileport create secret generic fileport \
+  --from-literal=secret-key="$(openssl rand -base64 48)" \
+  --from-literal=local-users='jan:$argon2id$v=19$m=19456,t=2,p=1$...'
+```
+
+Leave `oidc.issuer` empty to offer only this login; with both configured,
+the login page offers both. Changing a password means replacing the hash
+and restarting the pods (the chart does that itself when it manages the
+Secret). That also ends the sessions started with the old password, as does
+removing the user. Wrong passwords are limited per client address and per
+user name, see `login_attempts_*` under [Configuration file](#configuration-file).
+
 ## Configuration file
 
 The chart generates this file. Outside Kubernetes, write it yourself and
@@ -210,12 +259,22 @@ log_format = "json"                   # or "text"
 [database]
 url = "sqlite:///data/fileport.db"    # or postgres://user:pass@host/db
 
+[auth]                                # optional, defaults shown
+session_idle_minutes = 120            # a session ends after this time without activity
+session_max_hours = 12                # and after this time in any case
+
+# At least one of [oidc] and [[auth.local.users]] is required.
 [oidc]
 issuer = "https://auth.example.com"
 client_id = "fileport"
 allowed_groups = ["admins"]
 # allowed_subjects = [], scopes = ["openid", "profile", "email", "groups"],
-# groups_claim = "groups", session_idle_minutes = 120, session_max_hours = 12
+# groups_claim = "groups"
+
+[[auth.local.users]]                  # login with user name and password
+username = "jan"                      # letters, digits and . _ - @
+name = "Jan"                          # optional
+password_hash = "$argon2id$v=19$..."  # from `fileport hash-password`
 
 [limits]                              # all optional, defaults shown
 requests_per_second = 20              # per client address on the public listener
@@ -231,6 +290,9 @@ upload_max_file_bytes = 10737418240   # 10 GiB, upper bound for every upload sha
 unlock_attempts_per_client = 10       # wrong passwords per share within the window
 unlock_attempts_per_share = 300
 unlock_window_seconds = 600
+login_attempts_per_client = 10        # wrong passwords of local users within the window
+login_attempts_per_user = 100         # per user name, over all client addresses
+login_window_seconds = 600
 audit_retention_days = 365            # 0 = keep forever
 
 [delivery.webdav]                     # see "WebDAV" below
@@ -250,8 +312,11 @@ options = { root = "/mnt/inbox", show_hidden = false, follow_symlinks = false }
 
 Secrets are better passed through the environment: `FILEPORT_SECRET_KEY`
 (at least 32 characters; signs the cookies of the public listener and
-encrypts the stored share links), `FILEPORT_OIDC_CLIENT_SECRET` and
-`FILEPORT_DATABASE_URL`. If the secret key changes, existing links keep
+encrypts the stored share links), `FILEPORT_OIDC_CLIENT_SECRET`,
+`FILEPORT_DATABASE_URL` and `FILEPORT_LOCAL_USERS` (the password hashes of
+local users, one `username:hash` per line; a user listed there does not
+need a `password_hash` in the file, or an entry in the file at all). If the
+secret key changes, existing links keep
 working, but the admin interface can no longer show them until a new link is
 created for the share. `FILEPORT_LOG`
 sets the log filter, for example `info` or `fileport_server=debug`.
@@ -328,6 +393,7 @@ by hand.
 | `fileport_unlock_blocked_total` | | password attempts refused after too many wrong ones |
 | `fileport_admin_logins_total` | | administrators signed in |
 | `fileport_admin_login_failed_total` | | sign-ins that failed or were not permitted |
+| `fileport_admin_login_blocked_total` | | sign-ins with a password refused after too many failed ones |
 | `process_*` | | memory, CPU time, open files and start time of the process |
 
 `fileport_shares` comes from the database, so with several replicas each of
@@ -381,8 +447,9 @@ mkdir -p dev/data /tmp/fileport-dev/samples /tmp/fileport-dev/inbox
 cargo run -p fileport-server -- --config dev/config.toml
 ```
 
-Admin UI: <http://localhost:8081> (log in as `admin@example.com` /
-`password`), share links: <http://localhost:8080>. For work on the admin UI
+Admin UI: <http://localhost:8081> (log in through Dex as
+`admin@example.com` / `password`, or without Dex as `dev` /
+`development-only`), share links: <http://localhost:8080>. For work on the admin UI
 with hot reload, additionally run `npm run dev` in `web/admin` and open
 <http://localhost:5173>. A [`justfile`](justfile) wraps these commands.
 

@@ -183,9 +183,41 @@ pub struct ShareSettings {
     pub deliveries: Vec<String>,
 }
 
+/// How an administrator logged in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LoginMethod {
+    Oidc,
+    /// User name and password of a user from the configuration.
+    Local,
+}
+
+impl LoginMethod {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            LoginMethod::Oidc => "oidc",
+            LoginMethod::Local => "local",
+        }
+    }
+}
+
+impl FromStr for LoginMethod {
+    type Err = anyhow::Error;
+    fn from_str(s: &str) -> Result<Self> {
+        match s {
+            "oidc" => Ok(LoginMethod::Oidc),
+            "local" => Ok(LoginMethod::Local),
+            other => bail!("unknown login method {other:?}"),
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Session {
     pub id_hash: String,
+    pub method: LoginMethod,
+    /// For a password login, what identifies the password the session was
+    /// started with (see `LocalUsers`); empty otherwise.
+    pub credential: String,
     pub subject: String,
     pub name: String,
     pub email: String,
@@ -490,10 +522,13 @@ impl Db {
 
     pub async fn insert_session(&self, s: &Session) -> Result<()> {
         sqlx::query(
-            "INSERT INTO admin_sessions (id_hash, subject, name, email, created_at, last_seen_at, expires_at) \
-             VALUES ($1, $2, $3, $4, $5, $6, $7)",
+            "INSERT INTO admin_sessions \
+             (id_hash, method, credential, subject, name, email, created_at, last_seen_at, expires_at) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
         )
         .bind(&s.id_hash)
+        .bind(s.method.as_str())
+        .bind(&s.credential)
         .bind(&s.subject)
         .bind(&s.name)
         .bind(&s.email)
@@ -507,8 +542,8 @@ impl Db {
 
     pub async fn session(&self, id_hash: &str) -> Result<Option<Session>> {
         let row = sqlx::query(
-            "SELECT id_hash, subject, name, email, created_at, last_seen_at, expires_at \
-             FROM admin_sessions WHERE id_hash = $1",
+            "SELECT id_hash, method, credential, subject, name, email, created_at, last_seen_at, \
+             expires_at FROM admin_sessions WHERE id_hash = $1",
         )
         .bind(id_hash)
         .fetch_optional(&self.pool)
@@ -516,6 +551,8 @@ impl Db {
         let Some(row) = row else { return Ok(None) };
         Ok(Some(Session {
             id_hash: row.try_get("id_hash")?,
+            method: LoginMethod::from_str(&row.try_get::<String, _>("method")?)?,
+            credential: row.try_get("credential")?,
             subject: row.try_get("subject")?,
             name: row.try_get("name")?,
             email: row.try_get("email")?,

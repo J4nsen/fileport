@@ -4,7 +4,8 @@
 #   (cd web/admin && npm ci && npm run build)
 #   cargo run -p fileport-server -- --config dev/config.toml
 #
-# Admin UI:  http://localhost:8081   (admin@example.com / password)
+# Admin UI:  http://localhost:8081   (through Dex: admin@example.com / password,
+#                                     without it: dev / development-only)
 # Shares:    http://localhost:8080
 
 [server]
@@ -20,6 +21,13 @@ secret_key = "dev-only-secret-key-do-not-use-in-production"
 url = "sqlite://dev/data/fileport.db"
 # With `docker compose --profile postgres up -d`:
 # url = "postgres://fileport:fileport@127.0.0.1:5432/fileport"
+
+# A user that logs in with a password, so that the admin UI can be used
+# without Dex. Development only: the password is "development-only".
+[[auth.local.users]]
+username = "dev"
+name = "Dev Eloper"
+password_hash = "$argon2id$v=19$m=19456,t=2,p=1$YSJ7HBkBrHoGJabMe9oHow$1+w69LlW//mv5mL1gNFHSYgpmyzyLxkAD/rz73gRJtg"
 
 [oidc]
 issuer = "http://127.0.0.1:5556/dex"

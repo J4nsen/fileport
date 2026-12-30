@@ -2,7 +2,7 @@
   "$schema": "http://json-schema.org/draft-07/schema#",
   "title": "fileport chart values",
   "type": "object",
-  "required": ["image", "public", "admin", "oidc", "database", "secrets"],
+  "required": ["image", "public", "admin", "auth", "oidc", "database", "secrets"],
   "definitions": {
     "endpoint": {
       "type": "object",
@@ -94,6 +94,35 @@
         }
       }
     },
+    "auth": {
+      "type": "object",
+      "required": ["sessionIdleMinutes", "sessionMaxHours", "local"],
+      "additionalProperties": false,
+      "properties": {
+        "sessionIdleMinutes": { "type": "integer", "minimum": 1 },
+        "sessionMaxHours": { "type": "integer", "minimum": 1 },
+        "local": {
+          "type": "object",
+          "required": ["users"],
+          "additionalProperties": false,
+          "properties": {
+            "users": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "required": ["username"],
+                "additionalProperties": false,
+                "properties": {
+                  "username": { "type": "string", "minLength": 1, "maxLength": 64 },
+                  "name": { "type": "string", "maxLength": 100 },
+                  "passwordHash": { "type": "string" }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "oidc": {
       "type": "object",
       "required": ["issuer", "clientId"],
@@ -105,8 +134,16 @@
         "groupsClaim": { "type": "string" },
         "allowedGroups": { "type": "array", "items": { "type": "string" } },
         "allowedSubjects": { "type": "array", "items": { "type": "string" } },
-        "sessionIdleMinutes": { "type": "integer", "minimum": 1 },
-        "sessionMaxHours": { "type": "integer", "minimum": 1 }
+        "sessionIdleMinutes": {
+          "description": "Deprecated, use auth.sessionIdleMinutes.",
+          "type": "integer",
+          "minimum": 1
+        },
+        "sessionMaxHours": {
+          "description": "Deprecated, use auth.sessionMaxHours.",
+          "type": "integer",
+          "minimum": 1
+        }
       }
     },
     "secrets": {
@@ -120,7 +157,8 @@
           "properties": {
             "secretKey": { "type": "string", "minLength": 1 },
             "oidcClientSecret": { "type": "string", "minLength": 1 },
-            "databaseUrl": { "type": "string", "minLength": 1 }
+            "databaseUrl": { "type": "string", "minLength": 1 },
+            "localUsers": { "type": "string", "minLength": 1 }
           }
         },
         "secretKey": { "type": "string" },

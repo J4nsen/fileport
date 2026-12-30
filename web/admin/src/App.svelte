@@ -1,6 +1,7 @@
 <script lang="ts">
   import { api, ApiError, setUnauthorizedHandler, type Me } from "./lib/api";
   import Icon, { type IconName } from "./lib/Icon.svelte";
+  import Login from "./lib/Login.svelte";
   import { server } from "./lib/server.svelte";
   import { i18n, setLang, t } from "./lib/i18n.svelte";
   import { link, navigate, route, segments } from "./lib/router.svelte";
@@ -17,6 +18,8 @@
   });
 
   const RETURN_KEY = "fileport.return";
+  /** The identity provider sends the browser back to the start page. */
+  const rememberPage = () => sessionStorage.setItem(RETURN_KEY, location.pathname);
 
   async function load() {
     session = { state: "loading" };
@@ -72,9 +75,7 @@
       <div class="gate-icon"><Icon name="lock" size={28} /></div>
       <h1>{t("login.title")}</h1>
       <p class="muted">{t("login.text")}</p>
-      <a class="btn primary" href="/auth/login" onclick={() => sessionStorage.setItem(RETURN_KEY, location.pathname)}>
-        {t("login.button")}
-      </a>
+      <Login onlogin={load} onredirect={rememberPage} />
     </div>
   </div>
 {:else}
